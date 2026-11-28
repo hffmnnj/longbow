@@ -11,7 +11,7 @@ type Read = (name: (typeof overnightEquityTools)[number], input: Record<string, 
 
 type Eligibility = "eligible" | "ineligible" | "unknown";
 type OvernightQuote =
-  | { state: "fresh"; bid: number; ask: number; bidAt: number; askAt: number; lastRegular?: { price: number; at: number } }
+  | { state: "fresh"; bid: number; ask: number; bidAt: number; askAt: number; priorTrade?: { price: number; at: number } }
   | { state: "stale" | "unavailable" };
 
 interface OvernightStock {
@@ -51,10 +51,10 @@ function quoteOf(row: Record<string, unknown> | undefined, window: StockNightSes
       !Number.isFinite(bidAt) || !Number.isFinite(askAt) || bidAt > now || askAt > now) return { state: "unavailable" };
   if (Math.min(bidAt, askAt) < Math.max(window.openedAt, now - MAX_AGE_MS)) return { state: "stale" };
   const lastAt = timestamp(row.venue_last_trade_time), lastPrice = price(row.last_trade_price);
-  const lastRegular = Number.isFinite(lastAt) && lastAt < window.openedAt && Number.isFinite(lastPrice) && lastPrice > 0
+  const priorTrade = Number.isFinite(lastAt) && lastAt < window.openedAt && Number.isFinite(lastPrice) && lastPrice > 0
     ? { price: lastPrice, at: lastAt }
     : undefined;
-  return { state: "fresh", bid, ask, bidAt, askAt, ...(lastRegular === undefined ? {} : { lastRegular }) };
+  return { state: "fresh", bid, ask, bidAt, askAt, ...(priorTrade === undefined ? {} : { priorTrade }) };
 }
 
 export async function readOvernightEquities(

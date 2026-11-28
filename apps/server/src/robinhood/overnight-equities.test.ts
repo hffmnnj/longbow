@@ -19,12 +19,13 @@ describe("overnight stock window", () => {
     assert.equal(stockNightSession(clockAt("2026-12-04", 19 * 60 + 59)), null);
   });
 
-  it("flags Nasdaq's 21:00-04:00 ET session only from Sunday 2026-12-06 onward", () => {
+  it("flags Nasdaq from the December 6 launch and excludes the 03:55 ET handoff", () => {
     const eve = { tradingDay: "2026-12-07", openedAt: etToMs("2026-12-06", 20 * 60), endsAt: etToMs("2026-12-07", 4 * 60), nasdaqScheduled: false };
     assert.deepEqual(stockNightSession(clockAt("2026-12-06", 20 * 60)), eve);
     assert.deepEqual(stockNightSession(clockAt("2026-12-06", 20 * 60 + 59)), eve);
     assert.deepEqual(stockNightSession(clockAt("2026-12-06", 21 * 60)), { ...eve, nasdaqScheduled: true });
-    assert.deepEqual(stockNightSession(clockAt("2026-12-07", 3 * 60 + 59)), { ...eve, nasdaqScheduled: true });
+    assert.deepEqual(stockNightSession(clockAt("2026-12-07", 3 * 60 + 54)), { ...eve, nasdaqScheduled: true });
+    assert.deepEqual(stockNightSession(clockAt("2026-12-07", 3 * 60 + 55)), eve);
     assert.equal(stockNightSession(clockAt("2026-12-06", 19 * 60 + 59)), null);
     assert.equal(stockNightSession(clockAt("2026-12-07", 4 * 60)), null);
   });
@@ -82,7 +83,7 @@ describe("overnight equity read", () => {
       observedAt: now,
       stocks: [
         { symbol: "SPY", eligibility: "eligible", quote: { state: "fresh", bid: 678.12, ask: 678.2,
-          bidAt: now - 30_000, askAt: now - 10_000, lastRegular: { price: 678.4, at: Date.parse("2026-12-04T21:00:00Z") } } },
+          bidAt: now - 30_000, askAt: now - 10_000, priorTrade: { price: 678.4, at: Date.parse("2026-12-04T21:00:00Z") } } },
         { symbol: "QQQ", eligibility: "eligible", quote: { state: "stale" } },
         { symbol: "TSLA", eligibility: "unknown", quote: { state: "unavailable" } },
         { symbol: "IWM", eligibility: "ineligible", quote: { state: "unavailable" } },

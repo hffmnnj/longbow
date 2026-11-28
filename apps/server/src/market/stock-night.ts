@@ -23,6 +23,7 @@ export function stockNightSession(market: MarketClock): StockNightSession | null
     tradingDay,
     openedAt,
     endsAt,
-    nasdaqScheduled: eve >= NASDAQ_LAUNCH_ET && now >= etToMs(eve, 21 * 60),
+    // Nasdaq ends night matching five minutes before the day session begins.
+    nasdaqScheduled: eve >= NASDAQ_LAUNCH_ET && now >= etToMs(eve, 21 * 60) && now < endsAt - 5 * 60_000,
   };
 }
