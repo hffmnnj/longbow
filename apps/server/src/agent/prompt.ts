@@ -6,6 +6,7 @@ import type {
   MarketClock,
   Settings,
 } from "@rh/shared";
+import type { StockNightSession } from "../market/stock-night.ts";
 
 /**
  * Trader system prompt (stable sections, so the provider prompt cache stays
@@ -174,6 +175,8 @@ export interface CycleInput {
   account: AccountSnapshot | null;
   /** Set for live cycles; absent in simulations, which have no report tool. */
   isLastTradingDayOfWeek?: boolean;
+  /** Present in live cycles only; this research window does not authorize orders. */
+  stockNight?: StockNightSession | null;
   /** Blind and bootstrap scenarios have only price and simulated account data. */
   pricesOnlyReplay?: true;
 }
@@ -273,7 +276,7 @@ function intradayJob(cycleMinutesOpen: number): string {
 }
 
 const OVERNIGHT_JOB =
-  `Job: research only; the market is closed, so orders are impossible right now. ${OWNER_FIRST.replace(" and act on any owner order in it", "")} ` +
+  `Job: research only; Longbow does not send stock orders or execute stock stops outside the regular session. ${OWNER_FIRST.replace(" and act on any owner order in it", "")} ` +
   "If nothing material changed since the last cycle, journal a one-line hold and stop within a few minutes. Otherwise spend at most about 20 minutes moving the core book forward: screen for quality candidates, check one or two with analyst subagents in parallel, update their theses, and put the best ones with trigger, stop and size into plan.md. " +
   "If the session changes during this assignment, re-read get_risk_state to confirm the current session, journal and finish; do not expand research-only scope into execution. On weekends, run one simulation suite only if a rule change is worth testing.";
 
@@ -332,10 +335,14 @@ function pricesOnlyJob(kind: CycleKind, isOpen: boolean): string {
 
 /** User message for one scheduled cycle. All situational facts live here, never in the cached sections. */
 export function cycleInput(input: CycleInput): string {
-  const { kind, cycleId, market, settings, halts, account } = input;
+  const { kind, cycleId, market, settings, halts, account, stockNight } = input;
+  const watchOvernight = input.pricesOnlyReplay !== true && stockNight != null && (kind === "overnight" || kind === "manual");
   return [
     `Cycle ${cycleId} (${kind}).`,
-    `ET time: ${formatEt(market.now)}; session: ${sessionLabel(market)}${market.isOpen ? " (market open)" : ""}.`,
+    `ET time: ${formatEt(market.now)}; ${watchOvernight ? "Longbow stock execution" : "session"}: ${sessionLabel(market)}${market.isOpen ? " (market open)" : ""}.`,
+    ...(watchOvernight ? [
+      `Robinhood overnight research window for ${stockNight.tradingDay} through ${formatEt(stockNight.endsAt)}. Nasdaq's published night session is ${stockNight.nasdaqScheduled ? "scheduled open" : "not scheduled open"} at this time; that is not confirmation of Robinhood routing.`,
+    ] : []),
     `Next open: ${formatEt(market.nextOpen)}; next close: ${formatEt(market.nextClose)}${market.earlyClose ? " (early close)" : ""}.`,
     `Mode: ${modeLabel(settings.mode, settings.killSwitch)}; entries blocked: ${halts.length > 0 ? halts.join(", ") : "none"}.`,
     limitsLine(settings, account),
@@ -345,6 +352,11 @@ export function cycleInput(input: CycleInput): string {
     input.pricesOnlyReplay === true
       ? pricesOnlyJob(kind, market.isOpen)
       : jobFor(kind, market.isOpen, settings.cycleMinutesOpen, input.isLastTradingDayOfWeek),
+    ...(watchOvernight ? [
+      "Before deciding whether anything changed, use rh_overnight_equities for held company stocks and the most relevant stock watchlist names (up to 20 per call). Use only fresh quotes with verified eligibility; do not substitute untimestamped prices or infer a fill. If a material move changes the regular-session plan, capture the symbol, observed quote time and what to recheck at the open in the existing plan.md. Do not send or modify orders or stops.",
+    ] : input.pricesOnlyReplay !== true && stockNight !== undefined && kind === "pre_open" ? [
+      "Before rewriting plan.md, review any overnight evidence in the existing plan. Recheck it at the regular-session review; an overnight quote is not an opening quote.",
+    ] : []),
     "End the cycle with the one record_decision call.",
   ].join("\n");
 }

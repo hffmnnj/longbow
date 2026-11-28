@@ -1,8 +1,9 @@
 import { Type } from "typebox";
 import { defineExtension, defineTool, hook, ToolTask, type Extension } from "@earendil-works/pi-durable";
 import type { CallToolResult, Tool } from "@earendil-works/pi-mcp";
-import type { BrokerStatus } from "@rh/shared";
+import type { BrokerStatus, MarketClock } from "@rh/shared";
 import { BrokerMappingError, findTool, responseObject, textContent, validateArguments } from "./mapping.ts";
+import { MAX_OVERNIGHT_SYMBOLS, overnightEquityTools, readOvernightEquities } from "./overnight-equities.ts";
 import { compareRobinhoodPuts, MAX_PUTS, optionResearchTools, type OptionResearchClock } from "./options-research.ts";
 import { getOptionReadiness, optionReadinessTools, optionPreviewTools, previewLongOption } from "./option-preflight.ts";
 
@@ -23,7 +24,7 @@ const research = new Set([
 ]);
 
 export function beforeRobinhoodTool(call: { name: string }): { block: string } | undefined {
-  if (call.name.startsWith("rh_") && !["rh_status", "rh_compare_puts", "rh_options_readiness", "rh_preview_long_option"].includes(call.name) && !allowedTool(call.name.slice(3))) {
+  if (call.name.startsWith("rh_") && !["rh_status", "rh_compare_puts", "rh_options_readiness", "rh_preview_long_option", "rh_overnight_equities"].includes(call.name) && !allowedTool(call.name.slice(3))) {
     return { block: "This Robinhood tool is not available to the agent. Orders go through the deterministic order gate." };
   }
   return undefined;
@@ -42,9 +43,10 @@ export function robinhoodExtension(options: {
   tools: Tool[]; status(): BrokerStatus;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallToolResult>;
   marketClock?: () => OptionResearchClock;
+  stockClock?: () => MarketClock;
   optionExecution?: "xsp" | "close-only" | "unavailable";
 }): Extension {
-  const marketClock = options.marketClock;
+  const { marketClock, stockClock } = options;
   const has = (names: readonly string[]) => names.every((name) => options.tools.some((tool) => tool.name === name));
   const canCompare = marketClock && has(optionResearchTools);
   const canReadiness = has(optionReadinessTools);
@@ -63,6 +65,22 @@ export function robinhoodExtension(options: {
           return { output: [{ type: "text", text: JSON.stringify({ ...status, tools: status.tools.filter(allowedTool) }) }] };
         },
       }),
+      ...(stockClock && has(overnightEquityTools) ? [defineTool({
+        name: "rh_overnight_equities",
+        description: "Read-only overnight stock research. Checks the dedicated Robinhood account's symbol eligibility and timestamped bid/ask against the overnight window. No order, approval, or stop action; Nasdaq's scheduled window does not prove broker routing.",
+        parameters: Type.Object({
+          symbols: Type.Array(Type.String({ pattern: "^[A-Z][A-Z0-9.]{0,9}$" }), { minItems: 1, maxItems: MAX_OVERNIGHT_SYMBOLS, uniqueItems: true }),
+        }),
+        replay: "safe",
+        async execute({ symbols }, _api, context) {
+          try {
+            const result = await readOvernightEquities(symbols, read, stockClock, context.abortSignal);
+            return { output: [{ type: "text", text: JSON.stringify(result) }] };
+          } catch {
+            return { isError: true, output: [{ type: "text", text: "Robinhood overnight quote evidence is unavailable." }] };
+          }
+        },
+      })] : []),
       ...(canReadiness ? [defineTool({
         name: "rh_options_readiness",
         description: "Check options entitlement and Robinhood's trade approval setting for Longbow's dedicated MCP account. No account numbers or orders are returned.",
