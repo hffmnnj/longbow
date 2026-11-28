@@ -13,7 +13,7 @@ import { createRobinhoodOptionAdapter, optionAdapterTools } from "./option-adapt
 export type { OpenStopOrder, PnlTrade };
 
 const diagnosticOperations = new Set([
-  "get_accounts", "get_portfolio", "get_equity_positions", "get_equity_quotes", "get_equity_orders", "get_advanced_orders",
+  "get_accounts", "get_portfolio", "get_equity_positions", "get_equity_quotes", "get_equity_tradability", "get_equity_orders", "get_advanced_orders",
   "get_crypto_positions", "get_crypto_quotes", "get_crypto_orders", "get_pnl_trade_history",
   "review_equity_order", "place_equity_order", "cancel_equity_order", "preview_crypto_order",
   "place_crypto_order", "cancel_crypto_order", "search", "run_scan", "preview_scan",
@@ -410,6 +410,7 @@ export function createRobinhoodBroker(deps: {
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     extension() {
       return robinhoodExtension({ tools, status: () => broker.status(), call,
+        stockClock: () => calendar.clock(clock.now()),
         optionExecution: deps.config.LIVE_TRADING && optionAdapterTools.every((name) => tools.some((tool) => tool.name === name))
           ? deps.config.XSP_OPTIONS ? "xsp" : "close-only"
           : "unavailable",

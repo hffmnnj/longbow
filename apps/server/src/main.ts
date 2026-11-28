@@ -20,6 +20,7 @@ import { createSkillLibrary } from "./skills/library.ts";
 import { createNotes } from "./skills/notes.ts";
 import { createSkillsExtension } from "./skills/tools.ts";
 import { createMarketData } from "./market/market-data.ts";
+import { stockNightSession } from "./market/stock-night.ts";
 import { MarketCache } from "./market/cache.ts";
 import { createSectorDirectory } from "./market/sectors.ts";
 import { createMarketExtension } from "./market/tools.ts";
@@ -222,14 +223,16 @@ async function main(): Promise<void> {
     cycleInput: async (kind, cycleId) => {
       await gate.sync();
       await refreshAccount(`cycle-${cycleId}`);
+      const marketClock = calendar.clock(clock.now());
       return cycleInput({
         kind,
         cycleId,
-        market: calendar.clock(clock.now()),
+        market: marketClock,
         settings: store.getSettings(),
         halts: await gate.halts(),
         account: cachedAccount,
         isLastTradingDayOfWeek: isLastTradingDayOfWeek(calendar, calendar.etDate(clock.now())),
+        stockNight: stockNightSession(marketClock),
       });
     },
     // Safety net: a post_close cycle that ends without a daily report for the

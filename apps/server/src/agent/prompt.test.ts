@@ -182,9 +182,22 @@ describe("cycleInput", () => {
       assert.ok(text.includes("equity $10,250.50"), "summarizes equity");
       assert.ok(text.includes("SPY 10 sh"), "summarizes positions");
       assert.ok(text.includes("owner-preferences.md"), "reads owner preferences");
-      if (closed) assert.match(text, /orders are impossible/i, "closed cycles are research only");
+      if (closed) assert.match(text, /does not send stock orders or execute stock stops outside the regular session/, "closed stock cycles are research only");
     });
   }
+
+  it("uses the live overnight window for stock research and not replay or execution", () => {
+    const live = input({
+      kind: "overnight",
+      market: closedMarket,
+      stockNight: { tradingDay: "2026-12-07", openedAt: 1796605200000, endsAt: 1796634000000, nasdaqScheduled: true },
+    });
+    const text = cycleInput(live);
+    assert.match(text, /Nasdaq's published night session is scheduled open/);
+    assert.match(text, /rh_overnight_equities/);
+    assert.match(text, /Do not send or modify orders or stops/);
+    assert.doesNotMatch(cycleInput({ ...live, pricesOnlyReplay: true }), /rh_overnight_equities/);
+  });
 
   it("cycleInput_reports_the_invested_share_of_equity", () => {
     // 5,100 of 10,250.50 equity is 49.75 percent, rounded to 50.
