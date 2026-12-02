@@ -141,7 +141,10 @@ function marketRoutes(): FetchRoute[] {
       match: (u) => u.includes("VIX_History"),
       body: vixCsv(ALL_DATES, (i) => (i > ASOF_INDEX ? 90 : 15 + (i % 10))),
     },
-    { match: (u) => u.includes("daily-treasury"), body: treasuryCsv(TREASURY_DATES) },
+    {
+      match: (u) => u === "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rate-archives/par-yield-curve-rates-2025.csv",
+      body: treasuryCsv(TREASURY_DATES),
+    },
     {
       match: (u) => u.includes("company_tickers"),
       body: JSON.stringify({ 0: { cik_str: 320193, ticker: "AAPL" } }),

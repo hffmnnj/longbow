@@ -29,7 +29,7 @@ const TENORS: Record<string, string> = {
 export function treasuryUrl(year: number): string {
   return (
     `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/` +
-    `daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${year}&page&_format=csv`
+    `daily-treasury-rate-archives/par-yield-curve-rates-${year}.csv`
   );
 }
 
