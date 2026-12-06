@@ -114,6 +114,25 @@ describe("trader prompt sections", () => {
     assert.match(text, /Use cancel_order with our order id/);
   });
 
+  it("prompt_nonregular_rules_require_gate_verified_whole_share_limits_without_claiming_routing_fill_or_protection", async () => {
+    const text = await fullPrompt();
+    assert.match(text, /owner has authorized trading in that available window/);
+    assert.match(text, /only through submit_order, the risk engine and broker review/);
+    assert.match(text, /current account, exact-symbol eligibility and a fresh venue quote verified/);
+    assert.match(text, /whole-share limits only: no fractional shares, no market orders and no broker stop orders/);
+    assert.match(text, /gate persists and checks a best-effort protection plan during submit_order before entry/);
+    assert.match(text, /fails closed if that plan cannot persist/);
+    assert.match(text, /need not see an already-armed stop before proposing/);
+    assert.match(text, /confirm actual protection\/status from order state after any fill/);
+    assert.match(text, /treat uncertainty or a missing confirmation as not protection/);
+    assert.match(text, /never claim protection exists or works until order state confirms it/);
+    assert.match(text, /Preserve existing stops: never cancel, move down or replace protection to make room/);
+    assert.match(text, /Submitted is not filled/);
+    assert.match(text, /kill switch, mode, halts, owner taps, cash and buying-power controls still apply/);
+    assert.match(text, /stale or untimestamped overnight quote is never a basis for an entry/);
+    assert.doesNotMatch(text, /an overnight quote is never a basis for an entry/);
+  });
+
   it("owner_orders_quote_the_owner_verbatim_and_are_never_invented", async () => {
     const text = await fullPrompt();
     assert.match(text, /set ownerInstruction to the owner's own words quoted verbatim/);
@@ -182,21 +201,169 @@ describe("cycleInput", () => {
       assert.ok(text.includes("equity $10,250.50"), "summarizes equity");
       assert.ok(text.includes("SPY 10 sh"), "summarizes positions");
       assert.ok(text.includes("owner-preferences.md"), "reads owner preferences");
-      if (closed) assert.match(text, /does not send stock orders or execute stock stops outside the regular session/, "closed stock cycles are research only");
+      if (closed) {
+        assert.match(text, /research only while the current session\/window is closed/, "closed stock cycles are research only");
+        assert.match(text, /do not send stock orders or execute stock stops outside a verified permitted window/);
+        assert.doesNotMatch(text, /outside the regular session/);
+      }
     });
   }
 
-  it("uses the live overnight window for stock research and not replay or execution", () => {
-    const live = input({
+  const activeNight = { tradingDay: "2026-12-07", openedAt: 1796605200000, endsAt: 1796634000000, nasdaqScheduled: true };
+
+  it("cycleInput_overnight_scheduled_window_authorizes_only_gate_verified_whole_share_limits", () => {
+    const text = cycleInput(input({ kind: "overnight", market: closedMarket, stockNight: activeNight }));
+    assert.match(text, /Nasdaq's published night session is scheduled open/);
+    assert.match(text, /owner has authorized risk-gated trading in an available window/);
+    assert.match(text, /Nasdaq's schedule does not confirm Robinhood routing or eligibility/);
+    assert.match(text, /not confirmation of a fill/);
+    assert.match(text, /scheduled nonregular window is active for authorized trading, not blanket research-only/);
+    assert.match(text, /Submit only permitted nonregular whole-share limit orders through submit_order/);
+    assert.match(text, /current account, exact-symbol eligibility and a fresh venue quote/);
+    assert.match(text, /no fractional, market or broker stop orders at Robinhood in this window/);
+    assert.match(text, /gate persists and checks a best-effort protection plan during submit_order before entry/);
+    assert.match(text, /fails closed if that plan cannot persist/);
+    assert.match(text, /need not see an already-armed stop before proposing/);
+    assert.match(text, /confirm actual protection\/status from order state after any fill/);
+    assert.match(text, /never claim that protection exists or works until order state confirms it/);
+    assert.match(text, /submitted is not filled/);
+    assert.match(text, /preserve existing stops/);
+    assert.match(text, /kill switch, mode, halts, owner instruction and approval tap/);
+    assert.doesNotMatch(text, /research only while the current session\/window is closed/, "active window is not blanket research-only");
+    assert.doesNotMatch(text, /Do not send or modify orders or stops/, "active window does not forbid permitted orders");
+    assert.match(
+      cycleInput(input({ kind: "manual", market: closedMarket, stockNight: activeNight })),
+      /scheduled nonregular window is active/,
+      "manual cycles in the same scheduled window share the authorization",
+    );
+  });
+
+  it("cycleInput_overnight_robinhood_window_authorizes_trading_even_when_nasdaq_is_not_scheduled", () => {
+    const night = {
+      tradingDay: "2026-12-07",
+      openedAt: Date.parse("2026-12-07T01:00:00Z"),
+      endsAt: Date.parse("2026-12-07T09:00:00Z"),
+      nasdaqScheduled: false,
+    };
+    // 20:30 ET handoff (Robinhood window open from 20:00; Nasdaq label false until 21:00) and the 03:55 ET tail.
+    for (const now of [Date.parse("2026-12-07T01:30:00Z"), Date.parse("2026-12-07T08:55:00Z")]) {
+      const text = cycleInput(input({
+        kind: "overnight",
+        market: market({ now, session: "closed", isOpen: false }),
+        stockNight: night,
+      }));
+      assert.match(text, /not scheduled open/);
+      assert.match(text, /does not cancel this Robinhood window/);
+      assert.match(text, /scheduled nonregular window is active/);
+      assert.match(text, /Submit only permitted nonregular whole-share limit orders through submit_order/);
+      assert.match(text, /rh_overnight_equities/);
+      assert.doesNotMatch(text, /research only while the current session\/window is closed/);
+      assert.doesNotMatch(text, /Do not send or modify orders or stops/);
+    }
+  });
+
+  it("cycleInput_overnight_and_manual_pre_and_post_sessions_allow_nonregular_trading_without_the_night_read", () => {
+    for (const kind of ["overnight", "manual"] as const) {
+      for (const session of ["pre", "post"] as const) {
+        const text = cycleInput(input({
+          kind,
+          market: market({ session, isOpen: false }),
+          stockNight: null,
+        }));
+        assert.match(text, session === "pre" ? /Nonregular pre-market window/ : /Nonregular post-market window/);
+        assert.match(text, /scheduled nonregular window is active/);
+        assert.match(text, /Submit only permitted nonregular whole-share limit orders through submit_order/);
+        assert.match(text, /fresh rh_\* quote tools for this pre\/post session/);
+        assert.doesNotMatch(text, /rh_overnight_equities/, "night read is only for the 20:00-04:00 window");
+        assert.doesNotMatch(text, /research only while the current session\/window is closed/);
+      }
+    }
+  });
+
+  it("cycleInput_pre_open_in_pre_session_keeps_the_plan_and_adds_nonregular_trading", () => {
+    const text = cycleInput(input({
+      kind: "pre_open",
+      market: market({ session: "pre", isOpen: false }),
+      stockNight: null,
+    }));
+    assert.match(text, /classify the regime/);
+    assert.match(text, /Rewrite plan\.md/);
+    assert.match(text, /act on any owner order in it/);
+    assert.match(text, /explicit owner instruction may be submitted through submit_order via the gate/);
+    assert.match(text, /always awaits the owner's tap before placement/);
+    assert.match(text, /do not let it displace the duties below/);
+    assert.match(text, /Nonregular trading in this pre\/post window, in addition to the duties above/);
+    assert.match(text, /may submit only a permitted nonregular whole-share limit through submit_order/);
+    assert.doesNotMatch(text, /rh_overnight_equities/);
+  });
+
+  it("cycleInput_post_close_in_post_session_keeps_review_and_reports_and_adds_nonregular_trading", () => {
+    const text = cycleInput(input({
+      kind: "post_close",
+      market: market({ session: "post", isOpen: false }),
+      stockNight: null,
+      isLastTradingDayOfWeek: false,
+    }));
+    assert.match(text, /Load trade-review-and-calibration/);
+    assert.match(text, /skip the weekly report/);
+    assert.match(text, /act on any owner order in it/);
+    assert.match(text, /explicit owner instruction may be submitted through submit_order via the gate/);
+    assert.match(text, /always awaits the owner's tap before placement/);
+    assert.match(text, /do not let it displace the duties below/);
+    assert.match(text, /Nonregular trading in this pre\/post window, in addition to the duties above/);
+    assert.match(text, /may submit only a permitted nonregular whole-share limit through submit_order/);
+    assert.doesNotMatch(text, /rh_overnight_equities/);
+  });
+
+  it("cycleInput_pre_open_and_post_close_without_a_window_keep_owner_orders_research_only_without_losing_duties", () => {
+    const pre = cycleInput(input({ kind: "pre_open", market: closedMarket, stockNight: null }));
+    assert.match(pre, /classify the regime/);
+    assert.match(pre, /Rewrite plan\.md/);
+    assert.match(pre, /Read owner-preferences\.md first/);
+    assert.doesNotMatch(pre, /act on any owner order/);
+    assert.doesNotMatch(pre, /explicit owner instruction may be submitted/);
+    assert.doesNotMatch(pre, /Nonregular trading in this pre\/post window/);
+
+    const post = cycleInput(input({
+      kind: "post_close",
+      market: closedMarket,
+      stockNight: null,
+      isLastTradingDayOfWeek: false,
+    }));
+    assert.match(post, /Load trade-review-and-calibration/);
+    assert.match(post, /skip the weekly report/);
+    assert.match(post, /Read owner-preferences\.md first/);
+    assert.doesNotMatch(post, /act on any owner order/);
+    assert.doesNotMatch(post, /explicit owner instruction may be submitted/);
+    assert.doesNotMatch(post, /Nonregular trading in this pre\/post window/);
+  });
+
+  it("cycleInput_overnight_weekend_without_a_night_window_stays_research_only", () => {
+    const text = cycleInput(input({ kind: "overnight", market: closedMarket, stockNight: null }));
+    assert.match(text, /research only while the current session\/window is closed/);
+    assert.match(text, /do not send stock orders or execute stock stops outside a verified permitted window/);
+    assert.doesNotMatch(text, /outside the regular session/);
+    assert.doesNotMatch(text, /rh_overnight_equities|scheduled nonregular window is active|Robinhood overnight/);
+  });
+
+  it("cycleInput_prices_only_replay_never_gets_live_overnight_authorization_or_quotes", () => {
+    const text = cycleInput(input({
       kind: "overnight",
       market: closedMarket,
-      stockNight: { tradingDay: "2026-12-07", openedAt: 1796605200000, endsAt: 1796634000000, nasdaqScheduled: true },
-    });
-    const text = cycleInput(live);
-    assert.match(text, /Nasdaq's published night session is scheduled open/);
-    assert.match(text, /rh_overnight_equities/);
-    assert.match(text, /Do not send or modify orders or stops/);
-    assert.doesNotMatch(cycleInput({ ...live, pricesOnlyReplay: true }), /rh_overnight_equities/);
+      stockNight: activeNight,
+      pricesOnlyReplay: true,
+    }));
+    assert.match(text, /scenario price history/);
+    assert.doesNotMatch(text, /rh_overnight_equities|scheduled nonregular window is active|owner has authorized trading/);
+    const replayPre = cycleInput(input({
+      kind: "pre_open",
+      market: market({ session: "pre", isOpen: false }),
+      stockNight: null,
+      pricesOnlyReplay: true,
+    }));
+    assert.match(replayPre, /scenario price history/);
+    assert.doesNotMatch(replayPre, /rh_overnight_equities|scheduled nonregular window is active|Nonregular trading in this/);
+    assert.doesNotMatch(replayPre, /act on any owner order|explicit owner instruction may be submitted/);
   });
 
   it("cycleInput_reports_the_invested_share_of_equity", () => {
@@ -264,6 +431,27 @@ describe("playbooks", () => {
     const body = await skill("portfolio-heat");
     assert.ok(!body.includes("Hard ceiling: 3 percent"), "a 3% aggregate ceiling allowed only one position");
     assert.match(body, /about 12 percent of equity/);
+  });
+
+  it("small_account_keeps_fractional_sizing_for_regular_hours_and_whole_share_only_nonregular", async () => {
+    const body = await skill("small-account");
+    assert.match(body, /fractional sizing waits for regular hours/);
+    assert.match(body, /whole-share limits only/);
+    assert.match(body, /Do not round a fractional computed size up to fit nonregular/);
+    assert.match(body, /never cancel protection to make room for a nonregular order/);
+    assert.match(body, /gate can persist a best-effort protection plan before entry/);
+    assert.match(body, /confirm actual protection\/status from order state after any fill/);
+    assert.match(body, /treat uncertainty or a missing confirmation as not protection/);
+  });
+
+  it("position_sizing_nonregular_uses_the_same_stop_and_caps_without_rounding_up_or_claiming_protection", async () => {
+    const body = await skill("position-sizing-and-exits");
+    assert.match(body, /only whole-share limits go to Robinhood \(no fractional, market or broker stop orders there\)/);
+    assert.match(body, /do not round a fractional result up or tighten the stop to make it fit/);
+    assert.match(body, /gate can persist a best-effort protection plan before entry/);
+    assert.match(body, /confirm actual protection\/status from order state after any fill/);
+    assert.match(body, /never claim it exists or works until order state confirms it/);
+    assert.match(body, /scheduled window or fresh quote is not routing or a fill/);
   });
 
   it("regime_map_keeps_investing_in_corrections_but_not_in_bear_high_vol", async () => {

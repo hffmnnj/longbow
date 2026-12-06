@@ -12,13 +12,16 @@ import {
   type SystemOneGate,
 } from "@rh/shared";
 import { etDayEndEpoch } from "./calendar.ts";
-import { evaluate, sevenDaysAgo, countsAsSubmitted } from "./engine.ts";
-import { supportsTrading, isHeldStop, cancelOrder, watchStops, syncOrders, orderChanged, restingCryptoStops } from "./stops.ts";
+import { evaluate, sevenDaysAgo, countsAsSubmitted, countSubmittedBuysToday } from "./engine.ts";
+import { supportsTrading, isHeldStop, cancelHeldStop, cancelOrder, watchStops, syncOrders, orderChanged, restingCryptoStops } from "./stops.ts";
 import type { Broker, Clock, EventBus, Logger, MarketCalendar, MarketData, OptionApprovalReceipt, OrderGate, Store } from "../ports.ts";
 import type { SectorDirectory } from "../market/sectors.ts";
 import { FractionalPreflightError, PlacementQuoteUnavailableError } from "../robinhood/mapping.ts";
 import { evaluateLongOption, type LongOptionRiskInputs } from "./long-option.ts";
 import type { OptionPlacementAck } from "../robinhood/option-order-mapping.ts";
+import type { AfterHoursEquityAdapter } from "../robinhood/after-hours-equity.ts";
+import { createAfterHoursGate, isAfterHoursOrder } from "./after-hours-gate.ts";
+import { createManagedEquity } from "./managed-equity.ts";
 
 type OptionUpdate = Partial<Pick<OrderRecord, "status" | "brokerOrderId" | "filledQuantity" | "averageFillPrice" | "error">>;
 
@@ -52,6 +55,9 @@ export interface OrderGateDeps {
    * `gate` is "block" and the model reports a high-confidence concern.
    */
   entryReview?: (intent: OrderIntent, gate: SystemOneGate) => Promise<RiskCheck | undefined>;
+  afterHoursEquities?: AfterHoursEquityAdapter;
+  /** Keep reconciling scoped orders when live trading is locked. */
+  managedEquityReadOnly?: AfterHoursEquityAdapter;
   /** None until an option adapter can supply authoritative account, quote and lifecycle facts. */
   options?: {
     closeOnly?: boolean;
@@ -182,14 +188,38 @@ function checkFractionalMarketability(verdict: RiskVerdict, intent: OrderIntent,
   return { ...verdict, approved: verdict.approved && ok, checks: [...verdict.checks, { rule: "fractional_marketable", ok, detail }] };
 }
 
-export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: string): Promise<OrderRecord>; tick(): Promise<void>; sync(): Promise<void> } {
+export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: string): Promise<OrderRecord>; recover(): Promise<void>; tick(): Promise<void>; sync(): Promise<void> } {
   const { store, broker, calendar, clock, bus, log, market: marketData } = deps;
+  const liveTradingLocked = deps.managedEquityReadOnly !== undefined && deps.afterHoursEquities === undefined;
   let tail: Promise<unknown> = Promise.resolve();
   let latestSnapshot: AccountSnapshot | null = null;
   const shareOrders = (since: number) => store.ordersSince(since).filter((order) => !order.intent.longOption);
   // An unapproved ticket is never portable to a new account or a new process.
   // This private in-memory binding never enters SQLite, an event, or the API.
   const optionApprovalPins = new Map<string, string>();
+  const afterHours = createAfterHoursGate({ ...deps, ...(deps.afterHoursEquities ? { adapter: deps.afterHoursEquities } : {}),
+    ...(deps.managedEquityReadOnly ? { readOnlyAdapter: deps.managedEquityReadOnly } : {}) });
+  const managedAdapter = deps.afterHoursEquities ?? deps.managedEquityReadOnly;
+  const managed = createManagedEquity({
+    ...deps, ...(managedAdapter ? { adapter: managedAdapter } : {}), allowEffects: deps.afterHoursEquities !== undefined,
+    async entryInputs(symbol, symbols) {
+      const result = await fetchMarketInputs(marketData, symbol);
+      await deps.sectors?.resolve([symbol, ...symbols.filter((s) => !isCryptoSymbol(s))]);
+      return { ...result, sectorOf: (ticker: string) => deps.sectors?.get(ticker) };
+    },
+  });
+  function scopedEquityConflict(symbol: string): boolean {
+    // The effect lock is not a release of working or uncertain broker orders.
+    // A local held stop needs this exclusion even when it sends nothing itself.
+    return !isCryptoSymbol(symbol) && (managed.conflict(symbol) || afterHours.existingConflict(symbol));
+  }
+  function availableAccount(snapshot: AccountSnapshot, intent: OrderIntent): AccountSnapshot {
+    if (intent.side !== "buy" || !deps.afterHoursEquities) return snapshot;
+    const reserved = managed.reservedCash();
+    if (reserved <= 0) return snapshot;
+    return { ...snapshot, buyingPower: Math.max(0, snapshot.buyingPower - reserved),
+      ...(snapshot.settledCash === undefined ? {} : { settledCash: Math.max(0, snapshot.settledCash - reserved) }) };
+  }
 
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
     const next = tail.then(work, work);
@@ -249,6 +279,10 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
     }
     try {
       const facts = await adapter.facts(ticket, orders);
+      if (ticket.side === "buy-to-open" && deps.afterHoursEquities) {
+        facts.settledUnreservedCashCents = Math.max(0, facts.settledUnreservedCashCents - Math.ceil(managed.reservedCash() * 100));
+        facts.entriesUsed = Math.max(facts.entriesUsed, countSubmittedBuysToday(orders, calendar.etDate(clock.now()), managed.possibleDays));
+      }
       if (!facts.accountPin || currentId !== undefined && facts.accountPin !== optionApprovalPins.get(currentId)) {
         return refused("options_account", "The original approval account could not be verified. Propose a new ticket.");
       }
@@ -353,23 +387,47 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
     return updated;
   }
 
-  async function placeWithStopCancellation(intent: OrderIntent): ReturnType<Broker["placeOrder"]> {
+  function checkPlacementControls(intent: OrderIntent, source: "auto" | "approval"): void {
+    const settings = store.getSettings();
+    if (liveTradingLocked) throw new Error("Live trading is locked. No placement or stop cancellation was attempted.");
+    if (broker.status().state !== "connected") throw new Error("Robinhood is not connected.");
+    if (settings.killSwitch || settings.mode === "off" || source === "auto" && settings.mode !== "auto" ||
+        !isCryptoSymbol(intent.symbol) && !calendar.clock(clock.now()).isOpen) {
+      throw new Error("Trading controls or the market session changed before placement.");
+    }
+  }
+
+  async function placeWithStopCancellation(intent: OrderIntent, source: "auto" | "approval"): ReturnType<Broker["placeOrder"]> {
+    // A clean review does not authorize a trade after controls or the
+    // session have changed. Check before touching any held stop.
+    checkPlacementControls(intent, source);
+    const crypto = isCryptoSymbol(intent.symbol);
     const cancelledHeld: OrderRecord[] = [];
     if (supportsTrading(broker) && intent.side === "sell") {
       for (const stop of shareOrders(0).filter((o) => o.status === "held" && o.intent.symbol === intent.symbol)) {
-        cancelledHeld.push(await cancelOrder({ ...deps, broker }, stop.id));
+        cancelHeldStop(deps, stop);
+        cancelledHeld.push(stop);
       }
       // A resting native crypto stop locks the coins, so clear it before an exit by limit.
-      if (isCryptoSymbol(intent.symbol) && intent.orderType === "limit") {
-        for (const stop of restingCryptoStops(store, intent.symbol)) await cancelOrder({ ...deps, broker }, stop.id);
+      if (crypto && intent.orderType === "limit") {
+        for (const stop of restingCryptoStops(store, intent.symbol)) {
+          checkPlacementControls(intent, source);
+          await cancelOrder({ ...deps, broker }, stop.id);
+        }
+        checkPlacementControls(intent, source);
       }
     }
+    let placementInvoked = false;
     try {
+      // Local cancellation publishes synchronously. A subscriber can change
+      // the controls before this call ever reaches the broker.
+      if (!crypto) checkPlacementControls(intent, source);
+      placementInvoked = true;
       return await broker.placeOrder(intent);
     } catch (error) {
-      if (error instanceof FractionalPreflightError || error instanceof PlacementQuoteUnavailableError) {
+      if (!placementInvoked || error instanceof FractionalPreflightError || error instanceof PlacementQuoteUnavailableError) {
         for (const stop of cancelledHeld) {
-          orderChanged(deps, store.updateOrder(stop.id, { status: "held", updatedAt: clock.now() }));
+          orderChanged(deps, store.updateOrder(stop.id, { status: "held", updatedAt: placementInvoked ? clock.now() : stop.updatedAt }));
         }
       }
       throw error;
@@ -377,27 +435,31 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
   }
 
   function isExpired(order: OrderRecord, now: number): boolean {
-    return order.status === "pending_approval" && now >= etDayEndEpoch(calendar.etDate(order.createdAt));
+    if (order.status !== "pending_approval") return false;
+    if (now < order.createdAt) return true;
+    if (managed.managed(order)) return managed.isExpired(order, now);
+    if (isAfterHoursOrder(order)) return afterHours.isExpired(order, now);
+    if (isCryptoSymbol(order.intent.symbol)) return now >= etDayEndEpoch(calendar.etDate(order.createdAt));
+    const original = calendar.clock(order.createdAt);
+    return !original.isOpen || now >= original.nextClose;
   }
 
-  /** Marks every stale pending order expired. Returns the ones it expired. */
-  function sweepExpired(now: number): OrderRecord[] {
-    const expired: OrderRecord[] = [];
-    for (const order of store.ordersSince(0)) {
-      if (isExpired(order, now)) {
-        optionApprovalPins.delete(order.id);
-        const updated = store.updateOrder(order.id, { status: "expired", updatedAt: now });
-        publish(updated);
-        log.info("order expired", {
-          orderId: updated.id,
-          symbol: updated.intent.symbol,
-          side: updated.intent.side,
-          quantity: updated.intent.quantity,
-        });
-        expired.push(updated);
-      }
-    }
-    return expired;
+  function expireIfDue(order: OrderRecord, now = clock.now()): OrderRecord | undefined {
+    if (!isExpired(order, now)) return;
+    optionApprovalPins.delete(order.id);
+    afterHours.forget(order.id);
+    managed.forget(order.id);
+    const updated = store.updateOrder(order.id, { status: "expired", updatedAt: now,
+      ...(order.extendedProtection ? { extendedProtection: { ...order.extendedProtection, state: "complete" } } : {}) });
+    publish(updated);
+    log.info("order expired", {
+      orderId: updated.id, symbol: updated.intent.symbol, side: updated.intent.side, quantity: updated.intent.quantity,
+    });
+    return updated;
+  }
+
+  function sweepExpired(now: number): void {
+    for (const order of store.ordersSince(0)) expireIfDue(order, now);
   }
 
   function persistDrawdownTrip(
@@ -489,10 +551,18 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         ownerMessageId = matched.id;
       }
       const ownerMetadata = ownerMessageId === undefined ? {} : { ownerMessageId };
+      if (managed.handles(valid, now)) return managed.submit(valid, now, cycleId, ownerMessageId);
+      if (scopedEquityConflict(valid.symbol)) {
+        const order = store.addOrder({ createdAt: now, updatedAt: now, ...(cycleId === undefined ? {} : { cycleId }),
+          ...ownerMetadata, intent: valid, status: "rejected_risk", verdict: failedVerdict("Reconcile the existing 24 Hour Market order before trading this symbol.") });
+        publish(order);
+        return order;
+      }
+      if (afterHours.handles(valid, now)) return afterHours.submit(valid, now, cycleId, ownerMessageId);
 
       const duplicate = ownerMessageId === undefined ? store
         .ordersSince(now - DUPLICATE_RETRY_WINDOW_MS)
-        .find((o) => o.status === "rejected_risk" && isIdenticalRetry(o.intent, valid)) : undefined;
+        .find((o) => o.status === "rejected_risk" && !isAfterHoursOrder(o) && isIdenticalRetry(o.intent, valid)) : undefined;
       if (duplicate !== undefined) {
         const rules = duplicate.verdict.checks.filter((c) => !c.ok).map((c) => c.rule);
         const order: OrderRecord = {
@@ -560,7 +630,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
 
       const settings = store.getSettings();
       const market = calendar.clock(now);
-      const recentOrders = store.ordersSince(sevenDaysAgo(now)).filter(countsAsSubmitted);
+      const recentOrders = store.ordersSince(sevenDaysAgo(now));
       const lotOpenedEtDate = shareOrders(0)
         .filter(
           (o) =>
@@ -568,8 +638,9 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         )
         .map((o) => calendar.etDate(o.createdAt))
         .sort()[0];
-      const account = snapshot;
-      const openBuyCommitments = deps.openBuyCommitments?.();
+      const account = availableAccount(snapshot, valid);
+      const openBuyCommitments = deps.afterHoursEquities
+        ? [...(deps.openBuyCommitments?.() ?? []), ...managed.riskCommitments()] : deps.openBuyCommitments?.();
       if (ownerMessageId === undefined) await deps.sectors?.resolve([valid.symbol, ...account.positions.map((p) => p.symbol), ...(openBuyCommitments ?? []).map((o) => o.symbol)].filter((s) => !isCryptoSymbol(s)));
       const engineVerdict = evaluate({
         intent: valid,
@@ -579,6 +650,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         quote,
         market,
         equityMarks: store.equityMarks(calendar.etDate(now)),
+        ...(deps.afterHoursEquities ? { equityOrderDays: managed.possibleDays } : {}),
         recentOrders,
         ...(openBuyCommitments === undefined ? {} : { openBuyCommitments }),
         ...(lotOpenedEtDate === undefined ? {} : { lotOpenedEtDate }),
@@ -687,7 +759,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         return order;
       }
       try {
-        const placed = await placeWithStopCancellation(valid);
+        const placed = await placeWithStopCancellation(valid, "auto");
         const order = store.addOrder({
           createdAt: now,
           updatedAt: clock.now(),
@@ -739,6 +811,14 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         throw new Error(`order ${id} is ${existing.status}, not pending approval`);
       }
       if (existing.intent.longOption) return dispatchLongOption(existing, "approval");
+      if (managed.managed(existing)) return managed.approve(existing);
+      if (isAfterHoursOrder(existing)) return afterHours.approve(existing);
+      if (scopedEquityConflict(existing.intent.symbol)) {
+        const order = store.updateOrder(id, { status: "rejected_risk", updatedAt: clock.now(),
+          verdict: failedVerdict("Reconcile the existing 24 Hour Market order before trading this symbol.") });
+        publish(order);
+        return order;
+      }
 
       let snapshot: AccountSnapshot;
       try {
@@ -776,13 +856,13 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         return order;
       }
       const marketInputs = await marketInputsPromise;
+      const expiredAfterFacts = expireIfDue(existing);
+      if (expiredAfterFacts) return expiredAfterFacts;
 
       const settings = store.getSettings();
       const checkAt = clock.now();
       const market = calendar.clock(checkAt);
-      const recentOrders = store
-        .ordersSince(sevenDaysAgo(checkAt))
-        .filter(countsAsSubmitted);
+      const recentOrders = store.ordersSince(sevenDaysAgo(checkAt));
       const lotOpenedEtDate = shareOrders(0)
         .filter(
           (o) =>
@@ -792,16 +872,20 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         )
         .map((o) => calendar.etDate(o.createdAt))
         .sort()[0];
-      const openBuyCommitments = deps.openBuyCommitments?.();
+      const openBuyCommitments = deps.afterHoursEquities
+        ? [...(deps.openBuyCommitments?.() ?? []), ...managed.riskCommitments()] : deps.openBuyCommitments?.();
       if (existing.ownerMessageId === undefined) await deps.sectors?.resolve([existing.intent.symbol, ...snapshot.positions.map((p) => p.symbol), ...(openBuyCommitments ?? []).map((o) => o.symbol)].filter((s) => !isCryptoSymbol(s)));
+      const expiredAfterSectors = expireIfDue(existing);
+      if (expiredAfterSectors) return expiredAfterSectors;
       const engineVerdict = evaluate({
         intent: existing.intent,
         ownerDirected: existing.ownerMessageId !== undefined,
         settings,
-        account: snapshot,
+        account: availableAccount(snapshot, existing.intent),
         quote,
         market,
         equityMarks: store.equityMarks(calendar.etDate(checkAt)),
+        ...(deps.afterHoursEquities ? { equityOrderDays: managed.possibleDays } : {}),
         recentOrders,
         ...(openBuyCommitments === undefined ? {} : { openBuyCommitments }),
         ...(lotOpenedEtDate === undefined ? {} : { lotOpenedEtDate }),
@@ -859,8 +943,10 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         log.warn("approval failed on review", { orderId: id, symbol: existing.intent.symbol });
         return order;
       }
+      const expiredAfterReview = expireIfDue(existing);
+      if (expiredAfterReview) return expiredAfterReview;
       try {
-        const placed = await placeWithStopCancellation(existing.intent);
+        const placed = await placeWithStopCancellation(existing.intent, "approval");
         const order = store.updateOrder(id, {
           verdict,
           status: "submitted",
@@ -901,8 +987,11 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
         throw new Error(`order ${id} is ${existing.status}, not pending approval`);
       }
       optionApprovalPins.delete(id);
+      afterHours.forget(id);
+      managed.forget(id);
       const order = store.updateOrder(id, {
         status: "rejected_user",
+        ...(existing.extendedProtection ? { extendedProtection: { ...existing.extendedProtection, state: "complete" } } : {}),
         ...(reason === undefined ? {} : { error: reason.slice(0, 300) }),
         updatedAt: clock.now(),
       });
@@ -951,8 +1040,16 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
   }
 
   return { submit, approve, reject, halts,
+    reconcileEquity: (id, brokerOrderId) => enqueue(() => {
+      const order = store.getOrder(id);
+      return order && afterHours.standalone(order) ? afterHours.reconcile(id, brokerOrderId) : managed.reconcile(id, brokerOrderId);
+    }),
+    recover: () => enqueue(async () => { managed.recover(); afterHours.recover(); }),
     cancel: (id) => enqueue(async () => {
       const order = store.getOrder(id);
+      if (order && isAfterHoursOrder(order)) {
+        throw new Error("Cancel this 24 Hour Market order in Robinhood. Longbow will reconcile the broker result.");
+      }
       if (order?.intent.longOption) {
         if (!deps.options || !order.brokerOrderId || !["submitted", "partially_filled"].includes(order.status)) {
           throw new Error("Options cancellation requires a confirmed live broker order");
@@ -965,7 +1062,22 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
       if (!supportsTrading(broker)) throw new Error("Broker does not support cancellation");
       return cancelOrder({ ...deps, broker }, id);
     }),
-    tick: () => enqueue(async () => { await syncLongOptions(); if (supportsTrading(broker)) await watchStops({ ...deps, broker }); }),
-    sync: () => enqueue(async () => { await syncLongOptions(); if (supportsTrading(broker)) await syncOrders({ ...deps, broker }); }),
+    tick: () => enqueue(async () => {
+      if (deps.afterHoursEquities) sweepExpired(clock.now());
+      await syncLongOptions();
+      await managed.sync(true);
+      await afterHours.sync();
+      if (supportsTrading(broker)) {
+        const stopDeps = { ...deps, broker, syncOrder: (o: OrderRecord) => !isAfterHoursOrder(o) };
+        if (liveTradingLocked) await syncOrders(stopDeps);
+        else await watchStops(stopDeps);
+      }
+    }),
+    sync: () => enqueue(async () => {
+      await syncLongOptions();
+      await managed.sync(false);
+      await afterHours.sync();
+      if (supportsTrading(broker)) await syncOrders({ ...deps, broker, syncOrder: (o) => !isAfterHoursOrder(o) });
+    }),
   };
 }

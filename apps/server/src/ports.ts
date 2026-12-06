@@ -123,6 +123,19 @@ export interface Store {
     get(orderId: string): OptionApprovalReceipt | undefined;
     save(orderId: string, receipt: OptionApprovalReceipt): void;
   };
+  /** Private account binding for reading orders created before the exact claim ledger. */
+  afterHoursEquityPins?: {
+    get(orderId: string): string | undefined;
+    save(orderId: string, accountPin: string): void;
+  };
+  /** Account-pinned claims are private, never part of the order API or event stream. */
+  managedEquity?: {
+    get(orderId: string): ManagedEquityClaim | undefined;
+    list(): ManagedEquityClaim[];
+    claim(order: OrderRecord, claim: ManagedEquityClaim): OrderRecord;
+    apply(orderId: string, patch: OrderPatch, parent?: { id: string; patch: OrderPatch },
+      terminal?: Pick<ManagedEquityClaim, "terminalObservedAt" | "terminalVerifiedAt">): OrderRecord;
+  };
 
   /** Records an equity observation; the first of each ET day and the max of each ET month are kept. */
   markEquity(at: number, etDate: string, equity: number): void;
@@ -137,6 +150,33 @@ export interface Store {
   report(id: string): Report | undefined;
   /** Report summaries, newest first. */
   reports(query: { kind?: ReportKind; limit: number }): ReportSummary[];
+}
+
+type OrderPatch = Partial<Omit<OrderRecord, "id" | "createdAt">>;
+
+export interface ManagedEquityClaim {
+  orderId: string;
+  /** Standalone reducing order, not part of a contingent parent/child lifecycle. */
+  standaloneReducing?: true;
+  /** Set only on a protection sale. */
+  parentId?: string;
+  accountPin: string;
+  refId: string;
+  /** Hash of the exact broker-reviewed wire payload, including the account. */
+  payloadDigest: string;
+  /** Immutable review terms, with the account represented separately by its private pin. */
+  ticket: Pick<OrderIntent, "symbol" | "side" | "quantity" | "limitPrice" | "orderType" | "timeInForce">;
+  route: "all_day_hours" | "regular_hours";
+  phaseOpenedAt: number;
+  claimedAt: number;
+  /** Last changed terminal observation, unaffected by later quote checks. */
+  terminalObservedAt?: number;
+  /** A later same-account read confirmed the terminal quantity again. */
+  terminalVerifiedAt?: number;
+  /** Original worst-case buy commitment, before confirmed fills. */
+  cashUsd: number;
+  triggerPrice: number;
+  limitFloor: number;
 }
 
 export interface OptionApprovalReceipt {
@@ -176,6 +216,7 @@ export interface OrderGate {
   submit(intent: OrderIntent, cycleId?: string): Promise<OrderRecord>;
   approve(id: string): Promise<OrderRecord>;
   reject(id: string, reason?: string): Promise<OrderRecord>;
+  reconcileEquity?(id: string, brokerOrderId: string): Promise<OrderRecord>;
   /** Current halts for new entries. */
   halts(): Promise<HaltReason[]>;
 }

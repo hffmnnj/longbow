@@ -1,13 +1,14 @@
-import type {
-  HaltReason,
-  JournalEntry,
-  LongOptionTicket,
-  OrderRecord,
-  PushPayload,
-  ReportSummary,
-  ServerEvent,
-  SimRun,
-  StatusResponse,
+import {
+  isCryptoSymbol,
+  type HaltReason,
+  type JournalEntry,
+  type LongOptionTicket,
+  type OrderRecord,
+  type PushPayload,
+  type ReportSummary,
+  type ServerEvent,
+  type SimRun,
+  type StatusResponse,
 } from "@rh/shared";
 import type { EventBus, Logger } from "../ports.ts";
 import type { PushService } from "./service.ts";
@@ -31,6 +32,17 @@ const HALT_LABELS: Record<"daily_loss" | "drawdown" | "kill_switch", string> = {
   drawdown: "Monthly drawdown limit reached",
   kill_switch: "Kill switch engaged",
 };
+
+const AFTER_HOURS_EQUITY_RULE = "market_hours_24h";
+
+/** After-Hours (24 Hour Market) equities, excluding option tickets and crypto pairs. */
+function isAfterHoursEquity(order: OrderRecord): boolean {
+  return (
+    order.intent.longOption === undefined &&
+    !isCryptoSymbol(order.intent.symbol) &&
+    order.verdict.checks.some((check) => check.rule === AFTER_HOURS_EQUITY_RULE)
+  );
+}
 
 function formatQty(quantity: number): string {
   return Number.isInteger(quantity) ? String(quantity) : String(Number(quantity.toFixed(4)));
@@ -74,6 +86,37 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * Degraded managed protection on a filled parent buy, when confirmed shares
+ * remain. Watch paths keep the monitoring/triggered state while reporting
+ * unavailable/paused errors, so an `unconfirmed` state is not required. Treat
+ * any parent error as degraded rather than depending on exact error wording.
+ * Pre-fill statuses are excluded:
+ * a `triggering` buy (or a protective-sell child, which carries no protection
+ * payload) is submission uncertainty, handled by the uncertain-send notices.
+ */
+function protectionDegradation(order: OrderRecord): string | undefined {
+  const protection = order.extendedProtection;
+  if (
+    protection === undefined ||
+    protection.state === "complete" ||
+    !Number.isFinite(protection.remainingShares) ||
+    protection.remainingShares <= 0 ||
+    order.intent.side !== "buy" ||
+    order.intent.longOption !== undefined ||
+    isCryptoSymbol(order.intent.symbol) ||
+    order.status === "pending_approval" ||
+    order.status === "triggering" ||
+    order.status === "rejected_risk" ||
+    order.status === "rejected_user" ||
+    order.status === "expired"
+  )
+    return undefined;
+  const error = order.error?.trim();
+  if (error === undefined || error === "") return undefined;
+  return error;
+}
+
+/**
  * Watches the bus and pushes what matters in an automatic system: owner
  * approvals, submissions and failures, trading halts, agent/broker disconnects,
  * report publications, and finished simulations. Simulation live events carry
@@ -86,6 +129,10 @@ export function startNotifier(deps: NotifierDeps): () => void {
   const now = deps.now ?? Date.now;
   /** Order ids already notified, per id and status. */
   const seenOrders = new Set<string>();
+  /** Current protection-degradation signature per protected order; cleared on recovery. */
+  const degradedProtectionByOrder = new Map<string, string>();
+  /** Degradation episode count per protected order, so a redegradation gets a fresh push tag. */
+  const protectionEpisodeByOrder = new Map<string, number>();
   /** Simulation runs already notified, per run id. */
   const seenSims = new Set<string>();
   /** Last push time per tag, for the debounce. */
@@ -120,13 +167,58 @@ export function startNotifier(deps: NotifierDeps): () => void {
   }
 
   function onOrder(order: OrderRecord): void {
+    const degradation = protectionDegradation(order);
+    if (order.extendedProtection !== undefined && degradation === undefined) {
+      // A healthy/complete protected snapshot is a recovery: the next
+      // degradation is a new episode and must page again.
+      degradedProtectionByOrder.delete(order.id);
+    }
+    let protectionDegraded = false;
+    if (degradation !== undefined && order.extendedProtection !== undefined) {
+      protectionDegraded = true;
+      const remainingShares = order.extendedProtection.remainingShares;
+      const signature =
+        order.extendedProtection.state + "|" + formatQty(remainingShares) + "|" + degradation;
+      if (degradedProtectionByOrder.get(order.id) !== signature) {
+        degradedProtectionByOrder.set(order.id, signature);
+        const episode = (protectionEpisodeByOrder.get(order.id) ?? 0) + 1;
+        protectionEpisodeByOrder.set(order.id, episode);
+        deliver({
+          title: "Equity protection degraded",
+          body: `${order.intent.symbol} · ${formatQty(remainingShares)} ${remainingShares === 1 ? "share" : "shares"} remaining. ${degradation.slice(0, 200)} Check the position in Robinhood; do not assume a protective sale will execute — local protection is best-effort, not guaranteed.`,
+          url: "/?order=" + order.id,
+          tag: "order-" + order.id + "-protection-" + episode,
+        });
+      }
+    }
+    if (
+      protectionDegraded &&
+      (order.status === "filled" || order.status === "partially_filled" || order.status === "cancelled")
+    )
+      return;
     const ticket = order.intent.longOption;
     const ownerPending = order.status === "pending_approval" && order.ownerMessageId !== undefined;
     /** Option tickets await explicit approval even when no owner chat message routed them. */
     const optionPending = order.status === "pending_approval" && ticket !== undefined;
     /** An uncertain option send keeps its durable `triggering` claim and only carries an error. */
     const optionUncertain = order.status === "triggering" && ticket !== undefined && order.error !== undefined;
-    if (!ownerPending && !optionPending && !optionUncertain && order.status !== "submitted" && order.status !== "failed") return;
+    const afterHoursEquity = isAfterHoursEquity(order);
+    /** An uncertain after-hours equity send likewise rests in `triggering` with an error. */
+    const equityUncertain =
+      order.status === "triggering" && afterHoursEquity && ticket === undefined && order.error !== undefined;
+    /** Strategy after-hours equities await approval in approve mode, with no owner chat message. */
+    const afterHoursPending =
+      order.status === "pending_approval" && afterHoursEquity && order.ownerMessageId === undefined;
+    if (
+      !ownerPending &&
+      !optionPending &&
+      !optionUncertain &&
+      !equityUncertain &&
+      !afterHoursPending &&
+      order.status !== "submitted" &&
+      order.status !== "failed"
+    )
+      return;
     const key = `${order.id}:${order.status}`;
     if (seenOrders.has(key)) return;
     seenOrders.add(key);
@@ -149,6 +241,16 @@ export function startNotifier(deps: NotifierDeps): () => void {
       });
       return;
     }
+    if (afterHoursPending) {
+      const { side, quantity, symbol, limitPrice } = order.intent;
+      deliver({
+        title: "After-hours order awaiting approval",
+        body: `${side} ${formatQty(quantity)} ${symbol} @ $${limitPrice.toFixed(2)} limit.`,
+        url: `/?order=${order.id}`,
+        tag: `order-${order.id}-approval`,
+      });
+      return;
+    }
     if (order.status === "triggering") {
       // The error proves a placement attempt may have reached Robinhood; the
       // errorless transitional claim is not news.
@@ -156,6 +258,14 @@ export function startNotifier(deps: NotifierDeps): () => void {
         deliver({
           title: "Option submission uncertain",
           body: `${optionContract(ticket)} · ${optionSideLabel(ticket)} ${optionContracts(ticket)}: ${order.error.slice(0, 160)}`,
+          url: `/?order=${order.id}`,
+          tag: `order-${order.id}-uncertain`,
+        });
+      } else if (equityUncertain && order.error !== undefined) {
+        const { side, quantity, symbol, limitPrice } = order.intent;
+        deliver({
+          title: "After-hours submission uncertain",
+          body: `${side} ${formatQty(quantity)} ${symbol} · limit $${limitPrice.toFixed(2)}: submission unconfirmed — Robinhood may have accepted or filled it; do not retry.${side === "buy" ? " Unverified fills cannot be protected." : " Remaining shares may be unprotected."} Error: ${order.error.slice(0, 160)}`,
           url: `/?order=${order.id}`,
           tag: `order-${order.id}-uncertain`,
         });
@@ -175,6 +285,15 @@ export function startNotifier(deps: NotifierDeps): () => void {
       }
       const { side, symbol, quantity, limitPrice, thesis } = order.intent;
       const notional = quantity * limitPrice;
+      if (afterHoursEquity) {
+        deliver({
+          title: "Order submitted",
+          body: `${side} ${formatQty(quantity)} ${symbol} @ $${limitPrice.toFixed(2)} limit · $${notional.toFixed(2)} notional. Submitted to the broker; not filled.`,
+          url: `/?order=${order.id}`,
+          tag: `order-${order.id}`,
+        });
+        return;
+      }
       deliver({
         title: `${side === "buy" ? "Bought" : "Sold"} ${formatQty(quantity)} ${symbol}`,
         body: `Limit $${limitPrice.toFixed(2)} · $${notional.toFixed(2)} notional. ${firstSentence(thesis)}`,

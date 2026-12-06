@@ -32,6 +32,7 @@ StatusResponse _with({
   AgentState? agentState,
   String? lastError,
   int? nextCycleAt,
+  StockNight? stockNight,
 }) {
   final b = base ?? _fixture();
   final agent = agentState == null && lastError == null && nextCycleAt == null
@@ -42,6 +43,7 @@ StatusResponse _with({
           nextCycleAt: nextCycleAt ?? b.agent.nextCycleAt,
         );
   return b.copyWith(
+    stockNight: stockNight == null ? null : () => stockNight,
     agent: agent,
     liveTrading: liveTrading ?? b.liveTrading,
     settings: b.settings.copyWith(
@@ -180,10 +182,49 @@ void main() {
       );
       await _reveal(tester, find.text('30m open · 240m closed'));
       expect(find.text('Connected'), findsOneWidget);
-      expect(find.text('Market closed'), findsOneWidget);
+      expect(find.text('Regular market closed'), findsOneWidget);
       expect(find.textContaining('in 3h'), findsOneWidget);
       expect(find.text('Run now'), findsOneWidget);
       expect(find.text('30m open · 240m closed'), findsOneWidget);
+      _stopClock(h);
+    });
+
+    testWidgets('connections panel shows overnight window with honest limits', (tester) async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final h = await _start(
+        tester,
+        _with(
+          stockNight: StockNight(
+            tradingDay: '2026-12-07',
+            openedAt: now - 60 * 1000,
+            endsAt: now + 3600 * 1000,
+          ),
+        ),
+      );
+      await _reveal(tester, find.text('Overnight window'));
+      expect(find.text('Overnight window'), findsOneWidget);
+      expect(find.textContaining('Eligibility and routing are not guaranteed'), findsOneWidget);
+    expect(find.textContaining('local overnight protection, where available, is best effort'), findsOneWidget);
+      expect(find.textContaining('regular-hours only'), findsOneWidget);
+      expect(find.text('Regular market closed'), findsNothing);
+      _stopClock(h);
+    });
+
+    testWidgets('connections panel falls back after the overnight window expires', (tester) async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final h = await _start(
+        tester,
+        _with(
+          stockNight: StockNight(
+            tradingDay: '2026-12-07',
+            openedAt: now - 3600 * 1000,
+            endsAt: now - 60 * 1000,
+          ),
+        ),
+      );
+      await _reveal(tester, find.text('Regular market closed'));
+      expect(find.text('Overnight window'), findsNothing);
+      expect(find.text('Regular market closed'), findsOneWidget);
       _stopClock(h);
     });
 

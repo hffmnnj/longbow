@@ -275,6 +275,16 @@ void main() {
   group('orderOutcomes', () {
     test('lists non-zero statuses largest first with plain labels', () {
       expect(
+        orderOutcomes(const {OrderStatus.triggering: 2}),
+        [
+          const OrderOutcome(
+            status: OrderStatus.triggering,
+            label: 'Stop firing or sending',
+            count: 2,
+          ),
+        ],
+      );
+      expect(
         orderOutcomes(const {
           OrderStatus.filled: 3,
           OrderStatus.rejectedRisk: 5,

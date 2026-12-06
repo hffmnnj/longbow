@@ -1,5 +1,35 @@
 # Roadmap
 
+## Extended equity sessions — December 6, 2026
+
+- Nasdaq's scheduled 23/5 launch and Robinhood's existing 24 Hour Market are
+  distinct. The earlier #140 release provided overnight research only, not execution.
+- The account-specific session and quote validation, order and protection
+  lifecycle, and coordinated client status are implemented and verified locally.
+  The owner authorized agent trading throughout the available
+  sessions after disclosure of best-effort local overnight protection. No test
+  trades or live-control changes.
+- Finish-line checks include existing held-position exits and add-on buys, not
+  just flat-symbol entries; preserve residual protection and make any broker
+  reservation or unsupported route limitation explicit instead of claiming full
+  coverage from the first safe slice.
+- The flat-symbol implementation has passed an independent fake-broker and
+  SQLite lifecycle review; full web and Android test suites have also passed.
+  Protection-degradation alerts, fresh reconciliation confirmation, and
+  standalone sell crash recovery passed independent fixture-based review. A
+  local stop-cancellation control race was fixed and independently retested.
+  Live-session broker acceptance remains untested. Existing unpinned stop
+  reservations cannot safely be shared with a new order without broker-backed
+  reservation or a proven exclusive-account contract. Next: PR and deploy the
+  verified safe coverage, then read it back on the target without test trades.
+- Separate safety follow-up: a regular-hours broker placement exception after
+  review is currently recorded as failed even when the broker may have accepted
+  it; the regular identical-retry guard does not quarantine that case. Add
+  durable ambiguous-send reconciliation and prevent a possible duplicate before
+  allowing an automatic retry. Account separately for crypto and the legacy held
+  stop watcher, which also have placement paths; the new 24H route has its own
+  uncertainty guard.
+
 ## Slices (v1)
 
 | # | Slice | Owner | Status |

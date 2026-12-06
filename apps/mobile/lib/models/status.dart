@@ -83,6 +83,24 @@ class SystemOneStatus {
   final int? lastOkAt;
 }
 
+/// Scheduled overnight research window from the server. Schedule only:
+/// not proof any symbol, quote, routing, or order is available.
+@JsonSerializable(createToJson: false)
+class StockNight {
+  const StockNight({
+    required this.tradingDay,
+    required this.openedAt,
+    required this.endsAt,
+  });
+
+  factory StockNight.fromJson(Map<String, dynamic> json) =>
+      _$StockNightFromJson(json);
+
+  final String tradingDay;
+  final int openedAt;
+  final int endsAt;
+}
+
 @JsonSerializable(createToJson: false)
 class StatusResponse {
   const StatusResponse({
@@ -90,6 +108,7 @@ class StatusResponse {
     this.systemOne,
     required this.broker,
     required this.market,
+    this.stockNight,
     required this.settings,
     required this.account,
     required this.halts,
@@ -108,6 +127,9 @@ class StatusResponse {
   final SystemOneStatus? systemOne;
   final BrokerStatus broker;
   final MarketClock market;
+
+  /// Scheduled overnight research window; absent on older servers.
+  final StockNight? stockNight;
   final Settings settings;
   final AccountSnapshot? account;
   @JsonKey(unknownEnumValue: HaltReason.brokerDisconnected)
@@ -127,6 +149,7 @@ class StatusResponse {
     SystemOneStatus? systemOne,
     BrokerStatus? broker,
     MarketClock? market,
+    StockNight? Function()? stockNight,
     Settings? settings,
     AccountSnapshot? account,
     List<HaltReason>? halts,
@@ -140,6 +163,7 @@ class StatusResponse {
       systemOne: systemOne ?? this.systemOne,
       broker: broker ?? this.broker,
       market: market ?? this.market,
+      stockNight: stockNight != null ? stockNight() : this.stockNight,
       settings: settings ?? this.settings,
       account: account ?? this.account,
       halts: halts ?? this.halts,

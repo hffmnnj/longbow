@@ -57,6 +57,7 @@ abstract class HarnessApi {
   Future<List<OrderRecord>> orders([int limit = 100]);
   Future<OrderRecord?> approve(String id);
   Future<OrderRecord?> reject(String id, [String? reason]);
+  Future<OrderRecord?> reconcileEquity(String id, String brokerOrderId);
   Future<Settings> settings();
   Future<Settings?> patchSettings(SettingsPatch patch);
   Future<ConnectResponse> connectUrl();
@@ -272,6 +273,15 @@ class HttpHarnessApi implements HarnessApi {
         body: reason == null || reason.trim().isEmpty
             ? {}
             : {'reason': reason},
+        parse: (json) => _maybeObj(json, OrderRecord.fromJson),
+      );
+
+  @override
+  Future<OrderRecord?> reconcileEquity(String id, String brokerOrderId) =>
+      _mutate(
+        'POST',
+        '/api/orders/${Uri.encodeComponent(id)}/reconcile-equity',
+        body: {'brokerOrderId': brokerOrderId, 'confirmed': true},
         parse: (json) => _maybeObj(json, OrderRecord.fromJson),
       );
 

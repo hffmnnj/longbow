@@ -629,6 +629,34 @@ describe("app routes", () => {
     d = deps();
   });
 
+  it("requires CSRF and explicit exact-ID attestation for read-only equity reconciliation", async () => {
+    const brokerOrderId = "11111111-1111-4111-8111-111111111111";
+    const calls: Array<[string, string]> = [];
+    const gate: OrderGate = {
+      ...d.gate,
+      async reconcileEquity(id, ref) {
+        calls.push([id, ref]);
+        if (id !== "order-1") throw new Error("internal account reference must not leak");
+        return { ...orderRecord, brokerOrderId: ref, status: "submitted" };
+      },
+    };
+    const app = createApp({ ...d, gate });
+    const req = (id: string, body: unknown, csrf = true) => app.request(`/api/orders/${id}/reconcile-equity`, {
+      method: "POST", headers: { ...(csrf ? CSRF : {}), "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    assert.equal((await req("order-1", { brokerOrderId, confirmed: true }, false)).status, 403);
+    assert.equal((await req("order-1", { brokerOrderId, confirmed: false })).status, 400);
+    assert.equal((await req("order-1", { brokerOrderId: "not-an-id", confirmed: true })).status, 400);
+    assert.equal(calls.length, 0);
+    const accepted = await req("order-1", { brokerOrderId, confirmed: true });
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json() as OrderRecord).brokerOrderId, brokerOrderId);
+    const declined = await req("other", { brokerOrderId, confirmed: true });
+    assert.equal(declined.status, 409);
+    assert.match(await declined.text(), /remains quarantined; do not resubmit/);
+    assert.deepEqual(calls, [["order-1", brokerOrderId], ["other", brokerOrderId]]);
+  });
+
   it("serves the published Android app and says plainly when there is none", async () => {
     const dataDir = mkdtempSync("/tmp/apk-test-");
     try {
@@ -717,6 +745,25 @@ describe("app routes", () => {
     assert.equal(body.agent.state, "idle");
     assert.deepEqual(body.halts, []);
     assert.equal(body.settings.mode, DEFAULT_SETTINGS.mode);
+  });
+
+  it("reports the scheduled overnight window without changing the regular-session clock", async () => {
+    const calendar = createNyseCalendar();
+    const now = Date.parse("2026-12-07T02:30:00Z"); // Sunday 21:30 ET
+    const app = createApp(deps({ calendar, clock: { now: () => now } }));
+    const body = await (await app.request("/api/status")).json() as {
+      market: { isOpen: boolean; session: string }; stockNight: { tradingDay: string; openedAt: number; endsAt: number } | null;
+    };
+    assert.equal(body.market.isOpen, false);
+    assert.equal(body.market.session, "closed");
+    assert.deepEqual(body.stockNight, {
+      tradingDay: "2026-12-07", openedAt: Date.parse("2026-12-07T01:00:00Z"),
+      endsAt: Date.parse("2026-12-07T09:00:00Z"),
+    });
+    const weekend = createApp(deps({ calendar, clock: { now: () => Date.parse("2026-12-05T03:00:00Z") } }));
+    const closed = await (await weekend.request("/api/status")).json() as { stockNight: { openedAt: number; endsAt: number } | null };
+    assert.equal(closed.stockNight?.openedAt, Date.parse("2026-12-07T01:00:00Z"));
+    assert.equal(closed.stockNight?.endsAt, Date.parse("2026-12-07T09:00:00Z"));
   });
 
   it("approves and rejects orders through the gate", async () => {

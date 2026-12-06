@@ -8,6 +8,7 @@ import type {
   ReportSummary,
   SymbolDetail,
   NoteFile,
+  OrderRecord,
   PriceHistory,
   SettingsPatch,
   SkillSummary,
@@ -26,6 +27,7 @@ import {
   failOutbox,
   reconcileJournal,
   reconcileMessages,
+  upsertOrder,
   reconcileNotes,
   reconcileOrders,
   mergeTranscript,
@@ -426,6 +428,26 @@ class Harness {
       case "rejected_risk":
       case "failed": toast.error("Option not submitted", { description: order.error ?? "Review the order details for the failed check." }); break;
       default: toast.info("Option not confirmed", { description: "Check the order details for its latest status." });
+    }
+  }
+
+  /**
+   * Throws ApiError so the dialog can show 409/503 inline. On success the
+   * returned order replaces the local copy immediately; the server event
+   * reconciles to the same record. Busy-guarded: one request at a time.
+   */
+  async reconcileEquity(id: string, brokerOrderId: string): Promise<OrderRecord> {
+    const api = this.#api;
+    if (!api) throw new Error("Not connected");
+    const key = `reconcile:${id}`;
+    if (this.busy[key]) throw new Error("Reconciliation is already in progress for this order");
+    this.busy[key] = true;
+    try {
+      const order = await api.reconcileEquity(id, brokerOrderId.trim());
+      this.feed = { ...this.feed, orders: upsertOrder(this.feed.orders, order) };
+      return order;
+    } finally {
+      this.busy[key] = false;
     }
   }
 

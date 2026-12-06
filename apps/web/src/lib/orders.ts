@@ -1,4 +1,5 @@
 import { isCryptoSymbol, type LongOptionTicket, type OrderIntent, type OrderRecord, type OrderStatus, type RiskCheck } from "@rh/shared";
+import { ago, etStamp, priceFor, qtyFor } from "./format.ts";
 
 const OPTION_SYMBOL_RE = /^[A-Z][A-Z0-9.]{0,9}$/;
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -167,13 +168,93 @@ export function optionFilledTotal(contracts: number, perSharePrice: number): num
   return contracts * perSharePrice * 100;
 }
 
-/** Status text that never calls an option submission a held stop. */
+/** Risk-check rule the server stamps on orders routed through the after-hours equity session. */
+export const AFTER_HOURS_RULE = "market_hours_24h";
+
+/** True when the server verdict marks this as an after-hours (24 Hour Market) order. */
+export function isAfterHoursOrder(o: OrderRecord): boolean {
+  return o.verdict.checks.some((c) => c.rule === AFTER_HOURS_RULE);
+}
+
+/** A pending after-hours buy: approval needs proposed local protection terms on the ticket. */
+export function isPendingAfterHoursBuy(o: OrderRecord): boolean {
+  return o.status === "pending_approval" && o.intent.side === "buy" && !isOptionIntent(o.intent) && isAfterHoursOrder(o);
+}
+
+/**
+ * Status text that never calls an option submission a held stop, and never
+ * calls an after-hours send a stop firing: a triggering after-hours order
+ * with no error is still being sent, and one carrying an error may already
+ * have been accepted by the broker.
+ */
 export function orderStatusLabel(o: OrderRecord): string {
   if (isOptionIntent(o.intent)) {
     if (o.status === "triggering") return "Submission uncertain";
     if (o.status === "held") return "Held";
+  } else if (o.status === "triggering" && isAfterHoursOrder(o)) {
+    return o.error ? "Submission unconfirmed" : "Sending in progress";
   }
   return STATUS_LABEL[o.status];
+}
+
+/**
+ * What to show when an after-hours submission is unconfirmed (triggering
+ * with an error). Undefined in every other state, including a regular
+ * held stop firing and an option submission, which keep their own wording.
+ * Callers render this alongside the recorded order error; never offer a
+ * retry from it.
+ */
+export function orderUncertaintyNote(o: OrderRecord): string | undefined {
+  if (isOptionIntent(o.intent) || o.status !== "triggering" || !o.error || !isAfterHoursOrder(o)) return undefined;
+  return o.intent.side === "buy"
+    ? "This buy may have filled, and Longbow cannot protect an unverified fill. Verify it in Robinhood; do not retry the submission."
+    : "This sale may have filled; remaining shares may be unprotected, and this may be a triggered protective child sale. Verify it in Robinhood; do not retry the submission (never retry a possibly accepted protective sale).";
+}
+
+/** True for a well-formed broker order ID (UUID shape); surrounding whitespace is ignored. */
+export function isBrokerOrderId(value: string): boolean {
+  return UUID_RE.test(value.trim());
+}
+
+/** Reconciliation is offered only for an unconfirmed after-hours submission. */
+export function canReconcileEquity(o: OrderRecord): boolean {
+  return orderUncertaintyNote(o) !== undefined;
+}
+
+/** Values held by the reconciliation dialog while it is open. */
+export interface ReconcileEquityFormValues {
+  brokerId: string;
+  confirmed: boolean;
+  error: string | null;
+}
+
+/**
+ * The only form state a freshly opened reconciliation dialog may start
+ * from: no broker ID carried over from a cancelled, closed, submitted or
+ * previous-order attempt, and no confirmation carried over either.
+ */
+export function freshReconcileEquityForm(): ReconcileEquityFormValues {
+  return { brokerId: "", confirmed: false, error: null };
+}
+
+/** Submit stays disabled until a valid ID was entered and confirmed in this opening. */
+export function canSubmitReconcileEquity(
+  values: Pick<ReconcileEquityFormValues, "brokerId" | "confirmed">,
+  submitting: boolean,
+): boolean {
+  return isBrokerOrderId(values.brokerId) && values.confirmed && !submitting;
+}
+
+/**
+ * Exact local ticket for the reconciliation confirmation, so the owner can
+ * compare it in Robinhood before attesting. Never includes a broker ID.
+ */
+export function reconcileTicketSummary(o: OrderRecord): string {
+  const i = o.intent;
+  const side = i.side === "buy" ? "Buy" : "Sell";
+  const qty = qtyFor(i.symbol, i.quantity);
+  const priceLabel = fractionalQuoteLabel(i) ?? "Limit";
+  return side + " " + qty + " " + i.symbol + " \u00b7 " + priceLabel + " " + priceFor(i.symbol, i.limitPrice) + " \u00b7 Created " + etStamp(o.createdAt);
 }
 
 /** Total at risk at the limit: full option premium for valid tickets, share notional otherwise. */
@@ -192,6 +273,127 @@ export function fractionalQuoteLabel(i: OrderIntent): string | undefined {
 /** Expected value in % of notional after estimated round-trip costs. */
 export function expectedValuePct(i: OrderIntent): number {
   return i.probabilityWin * i.expectedGainPct - (1 - i.probabilityWin) * i.expectedLossPct - i.estimatedCostPct;
+}
+
+/** Best-effort Longbow extended-hours protection carried on an order, when the server sent one. */
+export type ExtendedProtection = NonNullable<OrderRecord["extendedProtection"]>;
+export type ExtendedProtectionState = ExtendedProtection["state"];
+
+const EXTENDED_PROTECTION_STATES: ReadonlySet<string> = new Set(["awaiting_fill", "monitoring", "triggered", "unconfirmed", "complete"]);
+
+/**
+ * Defensive read of the optional protection payload. Absent (older server
+ * or pre-protection orders), unknown-state, and malformed values all fall
+ * back to undefined so details simply omit the section.
+ */
+export function extendedProtectionOf(o: OrderRecord): ExtendedProtection | undefined {
+  const p = o.extendedProtection as Partial<ExtendedProtection> | undefined;
+  if (p == null || typeof p !== "object") return undefined;
+  if (typeof p.state !== "string" || !EXTENDED_PROTECTION_STATES.has(p.state)) return undefined;
+  if (!Number.isFinite(p.triggerPrice) || !Number.isFinite(p.limitFloor) || !Number.isFinite(p.remainingShares)) return undefined;
+  if (p.checkedAt !== undefined && !Number.isFinite(p.checkedAt)) return undefined;
+  return p as ExtendedProtection;
+}
+
+/** Display label for every local-protection state. */
+export const EXTENDED_PROTECTION_LABEL: Record<ExtendedProtectionState, string> = {
+  awaiting_fill: "Waiting for confirmed fill",
+  monitoring: "Best-effort local monitoring",
+  triggered: "Triggered; sale not confirmed",
+  unconfirmed: "Protection unconfirmed",
+  complete: "Protection complete",
+};
+
+/** A check older than this is stale and must not read as current monitoring. */
+export const EXTENDED_PROTECTION_STALE_MS = 5 * 60_000;
+
+/** Honest age text for the last local check: always in the past tense. */
+export function extendedProtectionCheckedLabel(p: ExtendedProtection, nowMs: number = Date.now()): string {
+  const at = p.checkedAt;
+  if (at === undefined || !Number.isFinite(at)) return "No check recorded";
+  if (at > nowMs) return "Last check recorded in the future; treat as stale";
+  const stale = nowMs - at > EXTENDED_PROTECTION_STALE_MS;
+  return `Last checked ${ago(at, nowMs)}${stale ? " (stale)" : ""}`;
+}
+
+/** True when there is no recent confirmed local check to stand behind. */
+export function isExtendedProtectionStale(p: ExtendedProtection, nowMs: number = Date.now()): boolean {
+  const at = p.checkedAt;
+  return at === undefined || !Number.isFinite(at) || at > nowMs || nowMs - at > EXTENDED_PROTECTION_STALE_MS;
+}
+
+/**
+ * True when protection reads monitoring/triggered but the parent managed
+ * order carries an error while shares remain: protection is unavailable
+ * (for example a risk denial preserved the trigger latch), so the state
+ * must never read as confirmed active monitoring.
+ */
+export function extendedProtectionUnavailable(
+  p: ExtendedProtection,
+  parentError?: string | null,
+): boolean {
+  return (
+    (p.state === "monitoring" || p.state === "triggered") &&
+    p.remainingShares > 0 &&
+    parentError != null &&
+    parentError.trim().length > 0
+  );
+}
+
+/**
+ * Heading label: monitoring with no recent confirmed check reads as
+ * unconfirmed, never as active monitoring. A monitoring/triggered state
+ * whose parent order has an error (with shares remaining) is paused and
+ * unconfirmed, never confirmed active monitoring.
+ */
+export function extendedProtectionDisplayLabel(
+  p: ExtendedProtection,
+  nowMs: number = Date.now(),
+  pendingApproval: boolean = false,
+  parentError?: string | null,
+): string {
+  if (pendingApproval) return "Proposed local protection";
+  if (extendedProtectionUnavailable(p, parentError)) return "Protection unconfirmed; monitoring paused";
+  if (p.state === "monitoring" && isExtendedProtectionStale(p, nowMs)) return "Monitoring status unconfirmed";
+  return EXTENDED_PROTECTION_LABEL[p.state];
+}
+
+/** Guidance matching the display label, so stale or errored monitoring never reads as protection. */
+export function extendedProtectionDisplayGuidance(
+  p: ExtendedProtection,
+  nowMs: number = Date.now(),
+  pendingApproval: boolean = false,
+  parentError?: string | null,
+): string {
+  if (pendingApproval) {
+    return "Not active until a fill is confirmed. Local protection is best effort only, not a guaranteed or broker-native stop.";
+  }
+  if (extendedProtectionUnavailable(p, parentError)) {
+    return `Protection is paused and unconfirmed: ${parentError!.trim()}. Treat monitoring as unconfirmed, not protection, and check the position in Robinhood.`;
+  }
+  if (p.state === "monitoring" && isExtendedProtectionStale(p, nowMs)) {
+    return "Longbow has not confirmed a recent local check; treat monitoring as unconfirmed, not protection, and check the position in Robinhood.";
+  }
+  return extendedProtectionGuidance(p.state);
+}
+
+/**
+ * Guidance under the protection state. Monitoring is local and best-effort:
+ * never a guaranteed or broker-native stop.
+ */
+export function extendedProtectionGuidance(state: ExtendedProtectionState): string {
+  switch (state) {
+    case "awaiting_fill":
+      return "Waiting for a confirmed fill before local protection can start.";
+    case "monitoring":
+      return "Longbow watches locally; this is best effort only, not a guaranteed or broker-native stop.";
+    case "triggered":
+      return "Longbow triggered a sale; the sale itself is not confirmed.";
+    case "unconfirmed":
+      return "Longbow could not confirm protection. Check the position in Robinhood.";
+    case "complete":
+      return "Local protection finished for the confirmed remaining shares.";
+  }
 }
 
 export function failedChecks(o: OrderRecord): RiskCheck[] {

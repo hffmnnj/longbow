@@ -134,13 +134,191 @@ double optionTotal(LongOptionTicket t) => (t.contracts * t.limitCents).toDouble(
 double optionFilledTotal(num contracts, num perSharePrice) =>
     contracts.toDouble() * perSharePrice.toDouble() * 100;
 
-/// Status text that never calls an option submission a held stop.
+/// Risk-check rule the server stamps on orders routed through the
+/// after-hours equity session.
+const String afterHoursRule = 'market_hours_24h';
+
+/// True when the server verdict marks this as an after-hours
+/// (24 Hour Market) order.
+bool isAfterHoursOrder(OrderRecord o) =>
+    o.verdict.checks.any((c) => c.rule == afterHoursRule);
+
+bool _hasError(OrderRecord o) => o.error != null && o.error!.isNotEmpty;
+
+/// A pending after-hours buy: approval needs proposed local protection
+/// terms on the ticket.
+bool isPendingAfterHoursBuy(OrderRecord o) =>
+    o.status == OrderStatus.pendingApproval &&
+    o.intent.side == OrderSide.buy &&
+    !isOptionIntent(o.intent) &&
+    isAfterHoursOrder(o);
+
+/// Status text that never calls an option submission a held stop, and never
+/// calls an after-hours send a stop firing: a triggering after-hours order
+/// with no error is still being sent, and one carrying an error may already
+/// have been accepted by the broker.
 String orderStatusLabel(OrderRecord o) {
   if (isOptionIntent(o.intent)) {
     if (o.status == OrderStatus.triggering) return 'Submission uncertain';
     if (o.status == OrderStatus.held) return 'Held';
+  } else if (o.status == OrderStatus.triggering && isAfterHoursOrder(o)) {
+    return _hasError(o) ? 'Submission unconfirmed' : 'Sending in progress';
   }
   return statusLabel(o.status);
+}
+
+/// What to show when an after-hours submission is unconfirmed (triggering
+/// with an error). Null in every other state, including a regular held
+/// stop firing and an option submission, which keep their own wording.
+/// Render alongside the recorded order error; never offer a retry from it.
+String? orderUncertaintyNote(OrderRecord o) {
+  if (isOptionIntent(o.intent) ||
+      o.status != OrderStatus.triggering ||
+      !_hasError(o) ||
+      !isAfterHoursOrder(o)) {
+    return null;
+  }
+  return o.intent.side == OrderSide.buy
+      ? 'This buy may have filled, and Longbow cannot protect an unverified fill. Verify it in Robinhood; do not retry the submission.'
+      : 'This sale may have filled; remaining shares may be unprotected, and this may be a triggered protective child sale. Verify it in Robinhood; do not retry the submission (never retry a possibly accepted protective sale).';
+}
+
+/// Display label for every local-protection state.
+const Map<ExtendedProtectionState, String> extendedProtectionLabels = {
+  ExtendedProtectionState.awaitingFill: 'Waiting for confirmed fill',
+  ExtendedProtectionState.monitoring: 'Best-effort local monitoring',
+  ExtendedProtectionState.triggered: 'Triggered; sale not confirmed',
+  ExtendedProtectionState.unconfirmed: 'Protection unconfirmed',
+  ExtendedProtectionState.complete: 'Protection complete',
+};
+
+String extendedProtectionLabel(ExtendedProtectionState state) =>
+    extendedProtectionLabels[state]!;
+
+/// Guidance under the protection state. Monitoring is local and
+/// best-effort: never a guaranteed or broker-native stop.
+String extendedProtectionGuidance(ExtendedProtectionState state) =>
+    switch (state) {
+      ExtendedProtectionState.awaitingFill =>
+        'Waiting for a confirmed fill before local protection can start.',
+      ExtendedProtectionState.monitoring =>
+        'Longbow watches locally; this is best effort only, not a guaranteed or broker-native stop.',
+      ExtendedProtectionState.triggered =>
+        'Longbow triggered a sale; the sale itself is not confirmed.',
+      ExtendedProtectionState.unconfirmed =>
+        'Longbow could not confirm protection. Check the position in Robinhood.',
+      ExtendedProtectionState.complete =>
+        'Local protection finished for the confirmed remaining shares.',
+    };
+
+/// True when there is no recent confirmed local check to stand behind.
+bool isExtendedProtectionStale(ExtendedProtection p, {int? nowMs}) {
+  final at = p.checkedAt;
+  if (at == null) return true;
+  final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  return at > now || now - at > extendedProtectionStaleMs;
+}
+
+/// True when protection reads monitoring/triggered but the parent managed
+/// order carries an error while shares remain: protection is unavailable
+/// (for example a risk denial preserved the trigger latch), so the state
+/// must never read as confirmed active monitoring.
+bool extendedProtectionUnavailable(ExtendedProtection p, String? parentError) {
+  return (p.state == ExtendedProtectionState.monitoring ||
+          p.state == ExtendedProtectionState.triggered) &&
+      p.remainingShares > 0 &&
+      parentError != null &&
+      parentError.trim().isNotEmpty;
+}
+
+/// Heading label: monitoring with no recent confirmed check reads as
+/// unconfirmed, never as active monitoring. A monitoring/triggered state
+/// whose parent order has an error (with shares remaining) is paused and
+/// unconfirmed, never confirmed active monitoring.
+String extendedProtectionDisplayLabel(
+  ExtendedProtection p, {
+  int? nowMs,
+  bool pendingApproval = false,
+  String? parentError,
+}) {
+  if (pendingApproval) return 'Proposed local protection';
+  if (extendedProtectionUnavailable(p, parentError)) {
+    return 'Protection unconfirmed; monitoring paused';
+  }
+  if (p.state == ExtendedProtectionState.monitoring &&
+      isExtendedProtectionStale(p, nowMs: nowMs)) {
+    return 'Monitoring status unconfirmed';
+  }
+  return extendedProtectionLabel(p.state);
+}
+
+/// Guidance matching the display label, so stale or errored monitoring
+/// never reads as protection.
+String extendedProtectionDisplayGuidance(
+  ExtendedProtection p, {
+  int? nowMs,
+  bool pendingApproval = false,
+  String? parentError,
+}) {
+  if (pendingApproval) {
+    return 'Not active until a fill is confirmed. Local protection is best effort only, not a guaranteed or broker-native stop.';
+  }
+  if (extendedProtectionUnavailable(p, parentError)) {
+    return 'Protection is paused and unconfirmed: ${parentError!.trim()}. Treat monitoring as unconfirmed, not protection, and check the position in Robinhood.';
+  }
+  if (p.state == ExtendedProtectionState.monitoring &&
+      isExtendedProtectionStale(p, nowMs: nowMs)) {
+    return 'Longbow has not confirmed a recent local check; treat monitoring as unconfirmed, not protection, and check the position in Robinhood.';
+  }
+  return extendedProtectionGuidance(p.state);
+}
+
+/// A check older than this is stale and must not read as current monitoring.
+const int extendedProtectionStaleMs = 5 * 60 * 1000;
+
+/// Honest age text for the last local check: always in the past tense.
+String extendedProtectionCheckedLabel(ExtendedProtection p, {int? nowMs}) {
+  final at = p.checkedAt;
+  if (at == null) return 'No check recorded';
+  final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  if (at > now) return 'Last check recorded in the future; treat as stale';
+  final stale = now - at > extendedProtectionStaleMs;
+  final age = ago(at, now: now);
+  return stale ? 'Last checked $age (stale)' : 'Last checked $age';
+}
+
+/// The protection payload to display, if any. Absent (older server),
+/// unknown-state, and malformed values fall back to null so details simply
+/// omit the section. The model parser already drops unknown states; this
+/// also guards non-finite numbers built by hand.
+ExtendedProtection? extendedProtectionOf(OrderRecord o) {
+  final p = o.extendedProtection;
+  if (p == null) return null;
+  if (!p.triggerPrice.isFinite ||
+      !p.limitFloor.isFinite ||
+      !p.remainingShares.isFinite) {
+    return null;
+  }
+  return p;
+}
+
+/// True for a well-formed broker order ID (UUID shape); surrounding
+/// whitespace is ignored.
+bool isBrokerOrderId(String value) =>
+    RegExp(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', caseSensitive: false).hasMatch(value.trim());
+
+/// Reconciliation is offered only for an unconfirmed after-hours submission.
+bool canReconcileEquity(OrderRecord o) => orderUncertaintyNote(o) != null;
+
+/// Exact local ticket for the reconciliation confirmation, so the owner
+/// can compare it in Robinhood before attesting. Never includes a
+/// broker order ID.
+String reconcileTicketSummary(OrderRecord o) {
+  final i = o.intent;
+  final side = i.side == OrderSide.buy ? 'Buy' : 'Sell';
+  final qty = qtyFor(i.symbol, i.quantity);
+  final priceLabel = fractionalQuoteLabel(i) ?? 'Limit';
+  return '$side $qty ${i.symbol} \u00b7 $priceLabel ${usd(i.limitPrice)} \u00b7 Created ${etStamp(o.createdAt)}';
 }
 
 /// Total at risk at the limit: full option premium for valid tickets, share notional otherwise.

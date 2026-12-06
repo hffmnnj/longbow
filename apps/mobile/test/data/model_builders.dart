@@ -47,19 +47,23 @@ StatusResponse testStatus({
   AgentState agentState = AgentState.idle,
   List<HaltReason> halts = const [],
   double? dayPnl,
+  StockNight? stockNight,
+  MarketClock? market,
 }) =>
     StatusResponse(
       agent: AgentStatus(state: agentState, model: 'main'),
       broker: const BrokerStatus(state: BrokerState.disconnected, tools: []),
-      market: const MarketClock(
-        now: 1,
-        session: MarketSession.closed,
-        isOpen: false,
-        tradingDay: '2026-10-26',
-        nextOpen: 2,
-        nextClose: 3,
-        earlyClose: false,
-      ),
+      market: market ??
+          const MarketClock(
+            now: 1,
+            session: MarketSession.closed,
+            isOpen: false,
+            tradingDay: '2026-10-26',
+            nextOpen: 2,
+            nextClose: 3,
+            earlyClose: false,
+          ),
+      stockNight: stockNight,
       settings: defaultSettings,
       account: const AccountSnapshot(
         at: 1,

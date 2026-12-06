@@ -21,12 +21,15 @@ import {
   type SettingsPatch,
 } from "@rh/shared";
 import { createOrderGate } from "./gate.ts";
+import { createEventBus } from "../events.ts";
 import { createNyseCalendar } from "./calendar.ts";
 import { watchStops } from "./stops.ts";
 import { openStore } from "../db/store.ts";
 import { BrokerMappingError, FractionalPreflightError, PlacementQuoteUnavailableError, fractionalExecution } from "../robinhood/mapping.ts";
-import type { Broker, Clock, EventBus, Logger, MarketData, Store } from "../ports.ts";
+import type { Broker, Clock, Logger, MarketData, Store } from "../ports.ts";
 import type { SectorDirectory } from "../market/sectors.ts";
+import type { AfterHoursEquityAdapter } from "../robinhood/after-hours-equity.ts";
+import { BUY_UNCONFIRMED, SELL_UNCONFIRMED } from "./managed-equity.ts";
 
 const NOW = Date.UTC(2026, 10, 2, 15, 5, 0);
 
@@ -217,6 +220,8 @@ function setup(options?: {
   entryReview?: Parameters<typeof createOrderGate>[0]["entryReview"];
   haltEquity?: Parameters<typeof createOrderGate>[0]["haltEquity"];
   optionBroker?: Parameters<typeof createOrderGate>[0]["options"];
+  afterHoursEquities?: AfterHoursEquityAdapter;
+  managedReadOnlyEquities?: AfterHoursEquityAdapter;
   ownerMessages?: { id: string; at: number; text: string }[];
 }) {
   const store = new FakeStore();
@@ -227,12 +232,8 @@ function setup(options?: {
   let now = NOW;
   const clock: Clock = { now: () => now };
   const events: ServerEvent[] = [];
-  const bus: EventBus = {
-    publish: (event: ServerEvent) => {
-      events.push(event);
-    },
-    subscribe: () => () => {},
-  };
+  const bus = createEventBus();
+  bus.subscribe((event) => { events.push(event); });
   const log: Logger = {
     info: () => {},
     warn: () => {},
@@ -251,11 +252,807 @@ function setup(options?: {
     ...(options?.entryReview === undefined ? {} : { entryReview: options.entryReview }),
     ...(options?.haltEquity === undefined ? {} : { haltEquity: options.haltEquity }),
     ...(options?.optionBroker === undefined ? {} : { options: options.optionBroker }),
+    ...(options?.afterHoursEquities === undefined ? {} : { afterHoursEquities: options.afterHoursEquities }),
+    ...(options?.managedReadOnlyEquities === undefined ? {} : { managedEquityReadOnly: options.managedReadOnlyEquities }),
     ...(options?.ownerMessages === undefined ? {} : { ownerMessagesSince: (since: number) => options.ownerMessages!.filter((message) => message.at >= since) }),
   };
   const gate = createOrderGate(deps);
-  return { store, broker, gate, events, market, createGateForStore: (store: Store) => createOrderGate({ ...deps, store }), setNow: (t: number) => (now = t) };
+  return { store, broker, gate, bus, events, market, createGateForStore: (store: Store) => createOrderGate({ ...deps, store }), setNow: (t: number) => (now = t) };
 }
+
+describe("24 Hour Market reducing-sale gate", () => {
+  const night = Date.parse("2026-12-07T02:00:00Z"); // Sunday 21:00 ET.
+  const sale = (): OrderIntent => ({ ...baseIntent(), side: "sell", quantity: 2, limitPrice: 150 });
+  function fixture(initialAt = night, mode: Settings["mode"] = "auto", ownerMessages?: NonNullable<Parameters<typeof setup>[0]>["ownerMessages"], database = ":memory:") {
+    let now = initialAt;
+    let available = 3;
+    let accountPin = "account-a";
+    let beforeSend = () => {};
+    let afterReview = () => {};
+    let placement: (order: OrderRecord) => Promise<string> = async () => "broker-24h-1";
+    let quoteTime = () => now - 1_000;
+    let spread = 0.10;
+    let price = 150;
+    let quantity = 20;
+    let settledCash = 50_000;
+    let equity = 100_000;
+    let workingEquityIds: string[] = [];
+    let changedEquityIds: string[] = [];
+    const byBrokerId = new Map<string, typeof brokerState>();
+    const unreadableIds = new Set<string>();
+    let brokerState: Awaited<ReturnType<AfterHoursEquityAdapter["state"]>> = {
+      status: "submitted", filledQuantity: 0,
+    };
+    const calls = { placement: 0, review: 0, accountPins: [] as string[], tickets: [] as Array<{ intent: OrderIntent; marketHours: string | undefined }>,
+      adoption: [] as Array<NonNullable<Parameters<AfterHoursEquityAdapter["state"]>[3]>> };
+    const adapter: AfterHoursEquityAdapter = {
+      async facts(symbol) {
+        return { accountPin, observedFrom: now, lastTradeAt: quoteTime(), workingEquityIds, changedEquityIds,
+          quote: { symbol, at: quoteTime(), last: price, bid: price - spread / 2, ask: price + spread / 2 },
+          snapshot: { ...baseSnapshot(), equity, settledCash, positions: quantity > 0 ?
+            [{ ...baseSnapshot().positions[0]!, quantity, sharesAvailableForSells: available }] : [] } };
+      },
+      async review(order, marketPin, marketHours) {
+        assert.equal(marketPin, accountPin);
+        ++calls.review;
+        calls.tickets.push({ intent: order.intent, marketHours });
+        afterReview();
+        return { refId: `ref-for-${order.id}`, payloadDigest: `digest-for-${order.id}`, async place(check) {
+          beforeSend();
+          check();
+          ++calls.placement;
+          return placement(order);
+        } };
+      },
+      async state(order, pin, _route, adoption) {
+        calls.accountPins.push(pin);
+        if (pin !== accountPin) throw new Error("different account");
+        if (order.brokerOrderId && unreadableIds.has(order.brokerOrderId)) throw new Error("broker state unavailable");
+        if (adoption) calls.adoption.push(adoption);
+        return (order.brokerOrderId ? byBrokerId.get(order.brokerOrderId) : undefined) ?? brokerState;
+      },
+    };
+    const core = setup({ afterHoursEquities: adapter, ...(ownerMessages === undefined ? {} : { ownerMessages }) });
+    const clock = { now: () => now };
+    const store = openStore(database, clock);
+    store.patchSettings({ mode });
+    const previous = initialAt - 86_400_000;
+    store.markEquity(previous, createNyseCalendar().etDate(previous), 100_000);
+    const setNow = (value: number) => { now = value; core.setNow(value); };
+    setNow(now);
+    return {
+      gate: core.createGateForStore(store), events: core.events,
+      recreateGate: () => core.createGateForStore(database === ":memory:" ? store : openStore(database, clock)), store, broker: core.broker,
+      readOnlyGate: (configure?: (broker: FakeBroker) => void) => {
+        const readonly = setup({ managedReadOnlyEquities: adapter });
+        readonly.setNow(now);
+        configure?.(readonly.broker);
+        return readonly.createGateForStore(database === ":memory:" ? store : openStore(database, clock));
+      },
+      calls, setNow, setAvailable: (value: number) => { available = value; },
+      setAccount: (value: string) => { accountPin = value; },
+      beforeSend: (action: () => void) => { beforeSend = action; }, afterReview: (action: () => void) => { afterReview = action; },
+      setPlacement: (action: typeof placement) => { placement = action; },
+      setQuoteTime: (fn: () => number) => { quoteTime = fn; },
+      setSpread: (value: number) => { spread = value; },
+      setPrice: (value: number) => { price = value; },
+      setPosition: (value: number) => { quantity = value; available = value; },
+      setSettledCash: (value: number) => { settledCash = value; },
+      setEquity: (value: number) => { equity = value; },
+      setWorkingIds: (value: string[]) => { workingEquityIds = value; },
+      setChangedIds: (value: string[]) => { changedEquityIds = value; },
+      setState: (id: string, value: typeof brokerState) => { byBrokerId.set(id, value); },
+      setStateUnreadable: (id: string, value: boolean) => { if (value) unreadableIds.add(id); else unreadableIds.delete(id); },
+      setBrokerState: (value: typeof brokerState) => { brokerState = value; },
+    };
+  }
+
+  it("runs eligible reducing sales in Sunday night and weekday pre/post without changing regular hours", async () => {
+    for (const at of [night, Date.parse("2026-12-07T13:00:00Z"), Date.parse("2026-12-07T23:00:00Z")]) {
+      const f = fixture(at);
+      f.beforeSend(() => {
+        const claimed = f.store.ordersSince(0)[0]!;
+        assert.equal(claimed.status, "triggering");
+        const evidence = f.store.managedEquity!.get(claimed.id);
+        assert.equal(evidence?.standaloneReducing, true);
+        assert.equal(evidence?.accountPin, "account-a");
+        assert.equal(evidence?.refId, `ref-for-${claimed.id}`);
+        assert.equal(evidence?.payloadDigest, `digest-for-${claimed.id}`);
+      });
+      const order = await f.gate.submit(sale());
+      assert.equal(createNyseCalendar().clock(at).isOpen, false);
+      assert.equal(order.status, "submitted", JSON.stringify(order.verdict.checks.filter((c) => !c.ok)));
+      assert.equal(order.brokerOrderId, "broker-24h-1");
+      assert.equal(f.store.managedEquity!.get(order.id)?.accountPin, "account-a");
+      assert.equal(JSON.stringify(order).includes("account-a"), false);
+      assert.equal(f.calls.placement, 1);
+      assert.equal(f.broker.placeCalls, 0);
+    }
+  });
+
+  it("expires local approvals at the phase boundary, not at midnight, without later-phase fallback", async () => {
+    const overnight = fixture(night, "approve");
+    const approved = await overnight.gate.submit(sale());
+    assert.equal(approved.status, "pending_approval");
+    overnight.setNow(Date.parse("2026-12-07T06:00:00Z")); // Monday 01:00 ET.
+    assert.equal((await overnight.gate.approve(approved.id)).status, "submitted");
+
+    const handoff = fixture(night, "approve");
+    const pending = await handoff.gate.submit(sale());
+    assert.equal(pending.status, "pending_approval");
+    handoff.setNow(Date.parse("2026-12-07T09:00:00Z")); // 04:00 ET and a different phase.
+    assert.equal((await handoff.gate.approve(pending.id)).status, "expired");
+    assert.equal(handoff.calls.review, 0);
+    assert.equal(handoff.broker.placeCalls, 0);
+  });
+
+  it("expires a half-day post-market approval at 17:00 ET, including across a broker review", async () => {
+    const f = fixture(Date.parse("2026-12-24T21:59:57Z"), "approve");
+    const pending = await f.gate.submit(sale());
+    assert.equal(pending.status, "pending_approval");
+    f.afterReview(() => f.setNow(Date.parse("2026-12-24T22:00:00Z")));
+    assert.equal((await f.gate.approve(pending.id)).status, "expired");
+    assert.equal(f.calls.review, 1);
+    assert.equal(f.calls.placement, 0);
+    assert.equal(f.broker.placeCalls, 0);
+  });
+
+  it("carries the established owner spread waiver through the after-hours review and final send only after a tap", async () => {
+    const ownerInstruction = "Sell two AAPL shares at $149.25 or better.";
+    const f = fixture(night, "auto", [{ id: "owner-msg-1", at: night - 60_000, text: ownerInstruction }]);
+    f.store.patchSettings({ risk: { maxSpreadBps: 5 } });
+    f.setSpread(0.8);
+
+    const automatic = await f.gate.submit({ ...sale(), limitPrice: 149.25 });
+    assert.equal(automatic.status, "rejected_risk");
+    assert.equal(automatic.verdict.checks.find((c) => c.rule === "spread")?.ok, false);
+
+    const owner = await f.gate.submit({ ...sale(), limitPrice: 149.25, ownerInstruction });
+    assert.equal(owner.status, "pending_approval");
+    assert.equal(owner.ownerMessageId, "owner-msg-1");
+    assert.equal(owner.verdict.checks.find((c) => c.rule === "spread")?.detail, "owner order: waived");
+    assert.equal(f.calls.review, 0);
+    assert.equal(f.calls.placement, 0);
+
+    const approved = await f.gate.approve(owner.id);
+    assert.equal(approved.status, "submitted");
+    assert.equal(approved.verdict.checks.find((c) => c.rule === "spread")?.detail, "owner order: waived");
+    assert.equal(f.calls.review, 1);
+    assert.equal(f.calls.placement, 1);
+  });
+
+  it("rejects unmatched owner quotes and does not waive the owner's hard price bound after hours", async () => {
+    const ownerInstruction = "Sell two AAPL shares at $140 or better.";
+    const f = fixture(night, "auto", [{ id: "owner-msg-1", at: night - 60_000, text: ownerInstruction }]);
+    const unmatched = await f.gate.submit({ ...sale(), ownerInstruction: "Sell any AAPL shares at any price." });
+    assert.equal(unmatched.status, "rejected_risk");
+    assert.equal(unmatched.verdict.checks.find((c) => c.rule === "owner_instruction")?.ok, false);
+
+    const belowBound = await f.gate.submit({ ...sale(), limitPrice: 140, ownerInstruction });
+    assert.equal(belowBound.status, "rejected_risk");
+    assert.equal(belowBound.ownerMessageId, "owner-msg-1");
+    assert.equal(belowBound.verdict.checks.find((c) => c.rule === "limit_vs_mid")?.ok, false);
+    assert.equal(f.calls.review, 0);
+    assert.equal(f.calls.placement, 0);
+  });
+
+  it("does not place if the account, settings, eligibility window or spread changes after review", async () => {
+    const cases: Array<(f: ReturnType<typeof fixture>) => void> = [
+      (f) => f.setAccount("account-b"),
+      (f) => f.store.patchSettings({ killSwitch: true }),
+      (f) => f.setNow(Date.parse("2026-12-07T09:00:00Z")),
+      (f) => f.setSpread(12),
+      (f) => f.setQuoteTime(() => night - 61_000),
+    ];
+    for (const change of cases) {
+      const f = fixture();
+      f.afterReview(() => change(f));
+      const order = await f.gate.submit(sale());
+      assert.equal(f.calls.review, 1);
+      assert.ok(["expired", "rejected_risk"].includes(order.status), order.status);
+      assert.equal(f.calls.placement, 0);
+      assert.equal(f.broker.placeCalls, 0);
+    }
+  });
+
+  it("rechecks just before send and holds mode changes for a human instead of auto-placing", async () => {
+    const afterAuth = fixture();
+    afterAuth.beforeSend(() => afterAuth.store.patchSettings({ killSwitch: true }));
+    assert.equal((await afterAuth.gate.submit(sale())).status, "rejected_risk");
+    assert.equal(afterAuth.calls.placement, 0);
+
+    const needsTap = fixture();
+    needsTap.afterReview(() => needsTap.store.patchSettings({ mode: "approve" }));
+    assert.equal((await needsTap.gate.submit(sale())).status, "pending_approval");
+    assert.equal(needsTap.calls.placement, 0);
+  });
+
+  it("never displaces held stops or consumes broker-reserved shares", async () => {
+    const held = fixture();
+    const protection = held.store.addOrder({
+      createdAt: night - 1, updatedAt: night - 1, intent: { ...sale(), quantity: 1.5, orderType: "stop_limit", stopPrice: 145 },
+      status: "held", verdict: { approved: true, checks: [], isExit: true },
+    });
+    assert.equal((await held.gate.submit(sale())).status, "rejected_risk");
+    assert.deepEqual(held.store.getOrder(protection.id), protection);
+    assert.equal(held.calls.review, 0);
+
+    const brokerReserved = fixture();
+    brokerReserved.setAvailable(1);
+    const blocked = await brokerReserved.gate.submit(sale());
+    assert.equal(blocked.status, "rejected_risk");
+    assert.ok(blocked.verdict.checks.some((c) => c.rule === "equity_sellable_shares" && !c.ok));
+    assert.equal(brokerReserved.calls.review, 0);
+  });
+
+  it("quarantines ambiguous placement across restart and regular-session fallback", async () => {
+    const f = fixture();
+    f.setPlacement(async () => { throw new Error("timed out after send"); });
+    const uncertain = await f.gate.submit(sale());
+    assert.equal(uncertain.status, "triggering");
+    assert.match(uncertain.error ?? "", /do not retry/i);
+    const restarted = f.recreateGate();
+    assert.equal((await restarted.submit(sale())).status, "rejected_risk");
+    f.setNow(Date.parse("2026-12-07T16:30:00Z"));
+    assert.equal((await restarted.submit(sale())).status, "rejected_risk");
+    assert.equal(f.calls.placement, 1);
+    assert.equal(f.broker.placeCalls, 0);
+  });
+
+  it("recovers a standalone sell claim with no response or error and adopts exact owner-attested evidence while locked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "equity-reducing-claim-"));
+    const f = fixture(night, "approve", undefined, join(dir, "store.sqlite"));
+    const pending = await f.gate.submit(sale());
+    assert.equal(pending.status, "pending_approval");
+    f.store.managedEquity!.claim(pending, {
+      orderId: pending.id, standaloneReducing: true, accountPin: "account-a", refId: "reviewed-sale-reference",
+      payloadDigest: "reviewed-sale-wire", ticket: { symbol: "AAPL", side: "sell", quantity: 2, limitPrice: 150, orderType: "limit", timeInForce: "day" },
+      route: "all_day_hours", phaseOpenedAt: Date.parse("2026-12-07T01:00:00Z"), claimedAt: night, cashUsd: 0, triggerPrice: 0, limitFloor: 150,
+    });
+    assert.equal(f.store.getOrder(pending.id)?.error, undefined);
+    const restarted = f.recreateGate();
+    await restarted.recover();
+    await restarted.recover();
+    assert.equal(f.events.filter((e) => e.type === "order" && e.order.id === pending.id && e.order.status === "triggering").length, 1);
+    assert.match(f.store.getOrder(pending.id)?.error ?? "", /sale unconfirmed.*do not retry/i);
+    assert.equal((await restarted.submit(sale())).status, "rejected_risk");
+    await assert.rejects(restarted.approve(pending.id), /triggering, not pending approval/);
+
+    const locked = f.readOnlyGate();
+    const duplicateId = "10000000-0000-4000-8000-000000000001";
+    f.store.addOrder({ createdAt: night, updatedAt: night, status: "filled", brokerOrderId: duplicateId, intent: sale(),
+      verdict: { approved: true, isExit: true, checks: [] } });
+    await assert.rejects(locked.reconcileEquity!(pending.id, duplicateId), /not eligible/);
+    await assert.rejects(locked.reconcileEquity!(pending.id, "not-a-uuid"), /not eligible/);
+    const exactId = "10000000-0000-4000-8000-000000000002";
+    f.setAccount("other-account");
+    await assert.rejects(locked.reconcileEquity!(pending.id, exactId), /different account/);
+    assert.equal(f.store.getOrder(pending.id)?.brokerOrderId, undefined);
+    f.setAccount("account-a");
+    f.setState(exactId, { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+    const adopted = await locked.reconcileEquity!(pending.id, exactId);
+    assert.equal(adopted.status, "partially_filled");
+    assert.equal(adopted.brokerOrderId, exactId);
+    assert.equal(adopted.filledQuantity, 1);
+    assert.equal(adopted.error, undefined);
+    assert.match(adopted.review ?? "", /Owner attested/);
+    assert.deepEqual(f.calls.adoption, [{ from: night - 5_000, until: night }]);
+    assert.equal(f.calls.review, 0);
+    assert.equal(f.calls.placement, 0);
+  });
+
+  it("warns but never guesses attribution for a legacy pin-only stranded sell", async () => {
+    const f = fixture(night, "approve");
+    const pending = await f.gate.submit(sale());
+    f.store.afterHoursEquityPins!.save(pending.id, "account-a");
+    f.store.updateOrder(pending.id, { status: "triggering" });
+    const restarted = f.recreateGate();
+    await restarted.recover();
+    const warned = f.store.getOrder(pending.id);
+    assert.equal(warned?.status, "triggering");
+    assert.match(warned.error ?? "", /lacks the original claim.*do not retry/i);
+    await assert.rejects(restarted.reconcileEquity!(pending.id, "10000000-0000-4000-8000-000000000002"), /not eligible/);
+    assert.deepEqual(f.store.getOrder(pending.id), warned);
+    assert.deepEqual(f.calls.accountPins, []);
+    assert.equal(f.calls.placement, 0);
+  });
+
+  it("does not arm a legacy stop over an uncertain or working extended sale after the live lock is restored", async () => {
+    for (const uncertain of [true, false]) {
+      const f = fixture();
+      f.setPosition(3.2);
+      if (uncertain) f.setPlacement(async () => { throw new Error("no placement response"); });
+      const saleOrder = await f.gate.submit({ ...sale(), quantity: 1 });
+      assert.equal(saleOrder.status, uncertain ? "triggering" : "submitted");
+      const regular = Date.parse("2026-12-07T16:30:00Z");
+      f.setNow(regular);
+      const readonly = f.readOnlyGate((broker) => {
+        broker.snapshotValue.positions[0] = { ...baseSnapshot().positions[0]!, quantity: 3.2, sharesAvailableForSells: 2.2 };
+        broker.quoteValue = { ...baseQuote(), at: regular };
+        Object.assign(broker, {
+          quotes: async () => [{ ...baseQuote(), last: 139 }],
+          cancelOrder: async () => assert.fail("must not cancel protection"),
+          orderState: async () => assert.fail("scoped order must not use the legacy sync path"),
+          executeStop: async () => assert.fail("must not execute protection while locked"),
+        });
+      });
+      const stop = { ...sale(), quantity: 2.2, orderType: "stop_limit", limitPrice: 139.3, stopPrice: 140, timeInForce: "gtc" } satisfies OrderIntent;
+
+      const blocked = await readonly.submit(stop);
+      assert.equal(blocked.status, "rejected_risk", JSON.stringify(blocked.verdict.checks.filter((check) => !check.ok)));
+      assert.match(blocked.verdict.checks[0]?.detail ?? "", /Reconcile the existing 24 Hour Market order/);
+      // A previously queued regular-hours approval must take the same path.
+      const pending = f.store.addOrder({
+        createdAt: blocked.createdAt, updatedAt: blocked.updatedAt, intent: stop, status: "pending_approval",
+        verdict: { approved: true, checks: [], isExit: true },
+      });
+      assert.equal((await readonly.approve(pending.id)).status, "rejected_risk");
+      assert.deepEqual(f.store.getOrder(saleOrder.id), saleOrder);
+      if (!uncertain) {
+        f.setBrokerState({ status: "cancelled", filledQuantity: 0 });
+        await readonly.sync();
+        assert.equal(f.store.getOrder(saleOrder.id)?.status, "cancelled");
+        assert.deepEqual(f.calls.accountPins, ["account-a"]);
+        const held = await readonly.submit({ ...stop, quantity: 2.1 });
+        assert.equal(held.status, "held");
+        await readonly.tick();
+        assert.deepEqual(f.store.getOrder(held.id), held);
+      } else {
+        await readonly.sync();
+        assert.deepEqual(f.store.getOrder(saleOrder.id), saleOrder);
+        assert.deepEqual(f.calls.accountPins, []);
+      }
+      assert.equal(f.calls.placement, 1);
+    }
+  });
+
+  it("refuses even a one-share surplus at the final send boundary if a legacy held stop appears", async () => {
+    const f = fixture(night, "approve");
+    f.setPosition(3.2);
+    const pending = await f.gate.submit({ ...sale(), quantity: 1 });
+    assert.equal(pending.status, "pending_approval");
+    let protection: OrderRecord | undefined;
+    f.beforeSend(() => {
+      protection = f.store.addOrder({
+        createdAt: night, updatedAt: night, intent: { ...sale(), quantity: 2.2, orderType: "stop_limit", limitPrice: 139.3, stopPrice: 140, timeInForce: "gtc" },
+        status: "held", verdict: { approved: true, checks: [], isExit: true },
+      });
+    });
+    assert.equal((await f.gate.approve(pending.id)).status, "rejected_risk");
+    assert.ok(protection, "stop appeared after approval, broker review, and final inventory read");
+    assert.deepEqual(f.store.getOrder(protection.id), protection);
+    assert.equal(f.calls.review, 1);
+    assert.equal(f.calls.placement, 0);
+    assert.equal(f.broker.placeCalls, 0);
+  });
+
+  it("keeps a partially filled order reserved after handoff until same-account cancellation is confirmed", async () => {
+    const f = fixture();
+    const order = await f.gate.submit(sale());
+    assert.equal(order.status, "submitted");
+    f.setNow(Date.parse("2026-12-07T09:05:00Z"));
+    f.setBrokerState({ status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+    const restarted = f.recreateGate();
+    f.setAccount("account-b");
+    await restarted.sync();
+    assert.equal(f.store.getOrder(order.id)?.status, "submitted");
+    f.setAccount("account-a");
+    await restarted.sync();
+    assert.equal(f.store.getOrder(order.id)?.status, "partially_filled");
+    assert.equal((await restarted.submit(sale())).status, "rejected_risk");
+    await assert.rejects(restarted.cancel(order.id), /Cancel.*in Robinhood/);
+    f.setBrokerState({ status: "cancelled", filledQuantity: 1, averageFillPrice: 150 });
+    await restarted.sync();
+    assert.equal(f.store.getOrder(order.id)?.status, "cancelled");
+    assert.equal(f.store.getOrder(order.id)?.filledQuantity, 1);
+    assert.deepEqual(f.calls.accountPins, ["account-a", "account-a", "account-a"]);
+  });
+
+  const purchase = (): OrderIntent => ({ ...baseIntent(), quantity: 2, timeStopDate: "2026-12-21" });
+
+  it("binds the exact stop trigger and floor to owner approval and durably claims before transport", async () => {
+    const f = fixture(night, "approve");
+    f.setPosition(0);
+    const pending = await f.gate.submit(purchase());
+    assert.equal(pending.status, "pending_approval", JSON.stringify(pending.verdict.checks.filter((c) => !c.ok)));
+    assert.deepEqual(pending.extendedProtection, { state: "awaiting_fill", triggerPrice: 140, limitFloor: 140, remainingShares: 0 });
+    assert.equal(f.calls.placement, 0);
+    const modified = await f.gate.submit(purchase());
+    f.store.updateOrder(modified.id, { extendedProtection: { ...modified.extendedProtection!, limitFloor: 139 } });
+    assert.equal((await f.gate.approve(modified.id)).status, "expired");
+    assert.equal(f.calls.placement, 0);
+    f.beforeSend(() => {
+      const claimed = f.store.getOrder(pending.id);
+      const proof = f.store.managedEquity!.get(pending.id);
+      assert.equal(claimed?.status, "triggering");
+      assert.equal(proof?.cashUsd, 300);
+      assert.equal(proof?.triggerPrice, 140);
+      assert.equal(proof?.limitFloor, 140);
+      assert.equal(proof?.refId, `ref-for-${pending.id}`);
+    });
+    const [first, repeat] = await Promise.allSettled([f.gate.approve(pending.id), f.gate.approve(pending.id)]);
+    assert.equal(first.status, "fulfilled");
+    if (first.status !== "fulfilled") return assert.fail("First owner approval did not execute");
+    assert.equal(first.value.status, "submitted", first.value.error ?? "owner approval failed");
+    assert.equal(repeat.status, "rejected");
+    assert.equal(first.value.extendedProtection?.state, "awaiting_fill");
+    assert.equal(f.calls.placement, 1);
+  });
+
+  it("refuses an explicit owner buy without separate stop authorization and fails closed on settled cash", async () => {
+    const ownerInstruction = "Buy two AAPL shares at $150.";
+    const owner = fixture(night, "auto", [{ id: "owner-buy", at: night - 1000, text: ownerInstruction }]);
+    owner.setPosition(0);
+    const denied = await owner.gate.submit({ ...purchase(), ownerInstruction });
+    assert.equal(denied.status, "rejected_risk");
+    assert.match(denied.verdict.checks[0]?.detail ?? "", /separate explicit authorization/);
+    assert.equal(owner.calls.review, 0);
+    const cash = fixture();
+    cash.setPosition(0);
+    cash.setSettledCash(299);
+    const rejected = await cash.gate.submit(purchase());
+    assert.equal(rejected.status, "rejected_risk");
+    assert.equal(rejected.verdict.checks.find((c) => c.rule === "notional_cap")?.ok, false);
+    assert.equal(cash.calls.placement, 0);
+  });
+
+  it("counts a Sunday-night entry against Monday across midnight and the regular open", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    f.store.patchSettings({ risk: { maxEntriesPerDay: 1 } });
+    const order = await f.gate.submit(purchase());
+    assert.equal(order.status, "submitted", JSON.stringify(order.verdict.checks.filter((c) => !c.ok)));
+    for (const time of ["2026-12-07T06:00:00Z", "2026-12-07T09:15:00Z", "2026-12-07T16:00:00Z"]) {
+      const at = Date.parse(time);
+      f.setNow(at);
+      f.broker.quoteValue = { ...baseQuote(), at };
+      assert.equal(f.store.getOrder(order.id)?.status, "submitted");
+      const competitor = await f.gate.submit({ ...purchase(), symbol: "MSFT" });
+      assert.equal(competitor.status, "rejected_risk", time);
+      assert.equal(competitor.verdict.checks.find((c) => c.rule === "entries_per_day")?.ok, false, time);
+    }
+    assert.equal(f.calls.placement, 1);
+    assert.equal(f.broker.placeCalls, 0);
+  });
+
+  it("does not erase an overnight loss halt when a lower mark starts the next ET date", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    f.store.patchSettings({ risk: { dailyLossHaltPct: 1 } });
+    f.store.markEquity(night, "2026-12-06", 100_000);
+    f.setEquity(98_000);
+    const beforeMidnight = await f.gate.submit(purchase());
+    assert.equal(beforeMidnight.verdict.checks.find((c) => c.rule === "daily_loss")?.ok, false);
+    const afterMidnight = Date.parse("2026-12-07T05:20:00Z");
+    f.setNow(afterMidnight);
+    f.store.markEquity(afterMidnight, "2026-12-07", 98_000);
+    const nextDay = await f.gate.submit(purchase());
+    assert.equal(nextDay.verdict.checks.find((c) => c.rule === "daily_loss")?.ok, false);
+    assert.equal(f.calls.placement, 0);
+  });
+
+  it("reconciles confirmed fills with kill, Off or the hard live lock engaged, without sending a protective sale", async () => {
+    for (const control of ["kill", "off", "live-lock"] as const) {
+      const f = fixture();
+      f.setPosition(0);
+      const parent = await f.gate.submit(purchase());
+      assert.equal(parent.status, "submitted", control);
+      f.setState("broker-24h-1", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+      f.setPosition(2);
+      f.setPrice(130);
+      if (control === "kill") f.store.patchSettings({ killSwitch: true });
+      if (control === "off") f.store.patchSettings({ mode: "off" });
+      const running = control === "live-lock" ? f.readOnlyGate() : f.gate;
+      await running.tick();
+      const observed = f.store.getOrder(parent.id)!;
+      assert.equal(observed.status, "filled", control);
+      assert.equal(observed.extendedProtection?.remainingShares, 2, control);
+      assert.equal(observed.extendedProtection?.state, "unconfirmed", control);
+      assert.match(observed.error ?? "", /paused by trading controls/);
+      assert.equal(f.calls.placement, 1, control);
+    }
+  });
+
+  it("persists a single paused-protection update for denied child risk, then latches the first safe send across restart", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    f.setPlacement(async (order) => order.intent.side === "buy" ? "filled-parent" : "first-protective-sale");
+    const parent = await f.gate.submit(purchase());
+    assert.equal(parent.status, "submitted");
+    f.setState("filled-parent", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+    f.setPosition(2);
+    f.setPrice(135);
+    f.store.patchSettings({ risk: { maxDayTrades5d: 0 } });
+
+    await f.gate.tick();
+    const paused = f.store.getOrder(parent.id)!;
+    assert.equal(paused.extendedProtection?.state, "triggered");
+    assert.equal(paused.extendedProtection?.remainingShares, 2);
+    assert.match(paused.error ?? "", /paused by risk controls.*day_trades.*shares may be unprotected/i);
+    const pausedEvents = () => f.events.filter((e) => e.type === "order" && e.order.id === parent.id && e.order.error === paused.error);
+    assert.equal(pausedEvents().length, 1);
+    const restarted = f.recreateGate();
+    await restarted.recover();
+    await restarted.recover();
+    assert.equal(pausedEvents().length, 2, "startup replays the persisted warning once");
+    f.setPrice(140.10); // Bid recovered above 140, but the breach remains latched.
+    await restarted.tick();
+    assert.equal(pausedEvents().length, 2, "the next denied risk evaluation does not republish the warning");
+    assert.deepEqual(f.store.getOrder(parent.id), paused);
+    assert.equal(f.store.ordersSince(0).length, 1);
+    assert.equal(f.calls.review, 1);
+    assert.equal(f.calls.placement, 1);
+
+    f.store.patchSettings({ risk: { maxDayTrades5d: 3 } });
+    await Promise.all([restarted.tick(), restarted.tick()]);
+    assert.equal(f.store.getOrder(parent.id)?.error, undefined);
+    assert.deepEqual(f.store.ordersSince(0).filter((o) => o.intent.side === "sell").map((o) =>
+      [o.brokerOrderId, o.intent.quantity, o.intent.limitPrice]), [["first-protective-sale", 2, 140]]);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.triggerPrice, 140);
+    assert.equal(f.calls.placement, 2);
+  });
+
+  it("warns on the triggered parent when the final protective sale recheck refuses to send", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    const parent = await f.gate.submit(purchase());
+    assert.equal(parent.status, "submitted");
+    f.setState("broker-24h-1", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+    f.setPosition(2);
+    f.setPrice(135);
+    f.afterReview(() => f.store.patchSettings({ risk: { maxDayTrades5d: 0 } }));
+
+    await f.gate.tick();
+    assert.equal(f.calls.review, 2);
+    assert.equal(f.calls.placement, 1);
+    const child = f.store.ordersSince(0).find((order) => order.intent.side === "sell");
+    assert.equal(child?.status, "rejected_risk");
+    assert.equal(f.store.managedEquity!.get(child.id), undefined, "nothing was sent or claimed");
+    const blocked = f.store.getOrder(parent.id);
+    assert.equal(blocked?.extendedProtection?.state, "triggered");
+    assert.match(blocked?.error ?? "", /paused by risk controls.*day_trades.*shares may be unprotected/i);
+  });
+
+  it("alerts on failed parent or child reconciliation and only recovers after fresh protection facts", async () => {
+    for (const failChild of [false, true]) {
+      const f = fixture();
+      f.setPosition(0);
+      f.setPlacement(async (order) => order.intent.side === "buy" ? "parent-order" : "protective-order");
+      const parent = await f.gate.submit(purchase());
+      f.setState("parent-order", failChild ? { status: "filled", filledQuantity: 2, averageFillPrice: 150 }
+        : { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+      f.setPosition(failChild ? 2 : 1);
+      if (failChild) f.setPrice(135);
+      await f.gate.tick();
+      assert.equal(f.calls.placement, failChild ? 2 : 1);
+      const expectedState = failChild ? "triggered" : "monitoring";
+      assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, expectedState);
+      const failingId = failChild ? "protective-order" : "parent-order";
+      f.setStateUnreadable(failingId, true);
+      await f.gate.tick();
+      const warned = f.store.getOrder(parent.id)!;
+      assert.match(warned.error ?? "", /verified order state unavailable/);
+      assert.equal(warned.extendedProtection?.state, expectedState);
+      await f.gate.tick();
+      assert.deepEqual(f.store.getOrder(parent.id), warned);
+      assert.equal(f.events.filter((e) => e.type === "order" && e.order.id === parent.id && e.order.error === warned.error).length, 1);
+      f.setStateUnreadable(failingId, false);
+      f.setQuoteTime(() => night - 61_000);
+      await f.gate.tick();
+      assert.equal(f.store.getOrder(parent.id)?.error, warned.error);
+      f.setQuoteTime(() => night - 1_000);
+      await f.gate.tick();
+      assert.equal(f.store.getOrder(parent.id)?.error, undefined);
+      assert.equal(f.calls.placement, failChild ? 2 : 1);
+    }
+  });
+
+  it("warns on a failed protective review or definitely unsent refusal, then allows only the first fresh send", async () => {
+    for (const failure of ["review", "send"] as const) {
+      const f = fixture();
+      f.setPosition(0);
+      f.setPlacement(async (order) => order.intent.side === "buy" ? "parent-order" : "protective-order");
+      const parent = await f.gate.submit(purchase());
+      f.setState("parent-order", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+      f.setPosition(2);
+      f.setPrice(135);
+      if (failure === "review") f.afterReview(() => { throw new Error("review unavailable"); });
+      else f.beforeSend(() => f.store.patchSettings({ risk: { maxDayTrades5d: 0 } }));
+      await f.gate.tick();
+      assert.equal(f.calls.placement, 1);
+      const child = f.store.ordersSince(0).find((o) => o.intent.side === "sell");
+      assert.equal(child?.status, "rejected_risk");
+      if (failure === "send") {
+        assert.match(child.error ?? "", /no request sent/i);
+        assert.equal(f.store.managedEquity!.get(child.id)?.parentId, parent.id);
+        f.beforeSend(() => {});
+        f.store.patchSettings({ risk: { maxDayTrades5d: 3 } });
+      } else {
+        assert.equal(f.store.managedEquity!.get(child.id), undefined);
+        f.afterReview(() => {});
+      }
+      assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+      assert.match(f.store.getOrder(parent.id)?.error ?? "", /protective sale could not be reviewed or sent/);
+      await Promise.all([f.gate.tick(), f.gate.tick()]);
+      assert.equal(f.calls.placement, 2);
+      assert.equal(f.store.getOrder(parent.id)?.error, undefined);
+      assert.deepEqual(f.calls.tickets.at(-1)?.intent.limitPrice, 140);
+      assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.triggerPrice, 140);
+    }
+  });
+
+  it("recovers an unacknowledged durable claim without a retry and only adopts explicit broker evidence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "equity-claim-"));
+    const f = fixture(night, "approve", undefined, join(dir, "store.sqlite"));
+    f.setPosition(0);
+    const pending = await f.gate.submit(purchase());
+    assert.equal(pending.status, "pending_approval");
+    const claimed = f.store.managedEquity!.claim(pending, {
+      orderId: pending.id, accountPin: "account-a", refId: "some-original-unique-ref", payloadDigest: "reviewed-wire",
+      ticket: { symbol: "AAPL", side: "buy", quantity: 2, limitPrice: 150, orderType: "limit", timeInForce: "day" },
+      route: "all_day_hours", phaseOpenedAt: Date.parse("2026-12-07T01:00:00Z"), claimedAt: night,
+      cashUsd: 300, triggerPrice: 140, limitFloor: 140,
+    });
+    assert.equal(claimed.error, undefined);
+    const restarted = f.recreateGate();
+    await restarted.recover();
+    await restarted.recover();
+    const recovered = f.store.getOrder(pending.id);
+    assert.equal(recovered?.status, "triggering");
+    assert.equal(recovered?.error, BUY_UNCONFIRMED);
+    assert.equal(recovered?.extendedProtection?.state, "unconfirmed");
+    assert.equal(recovered?.brokerOrderId, undefined);
+    assert.equal(f.calls.placement, 0);
+    f.store.patchSettings({ mode: "auto" });
+    f.setSettledCash(350);
+    const other = await restarted.submit({ ...purchase(), symbol: "MSFT" });
+    assert.equal(other.status, "rejected_risk");
+    assert.equal(other.verdict.checks.find((c) => c.rule === "notional_cap")?.ok, false);
+    f.setAccount("different");
+    await assert.rejects(restarted.reconcileEquity!(pending.id, "11111111-1111-4111-8111-111111111111"), /different account/);
+    assert.equal(f.store.getOrder(pending.id)?.brokerOrderId, undefined);
+    f.setAccount("account-a");
+    const verifiedId = "11111111-1111-4111-8111-111111111111";
+    f.setState(verifiedId, { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+    const adopted = await restarted.reconcileEquity!(pending.id, verifiedId);
+    assert.equal(adopted.brokerOrderId, verifiedId);
+    assert.equal(adopted.extendedProtection?.remainingShares, 1);
+    assert.equal(adopted.extendedProtection?.state, "monitoring");
+    assert.equal(adopted.error, undefined);
+    assert.equal(f.calls.placement, 0);
+  });
+
+  it("stops a managed buy at the effect boundary on a kill, mode or pinned-account change", async () => {
+    for (const setting of ["kill", "approval-mode", "account"] as const) {
+      const f = fixture();
+      f.setPosition(0);
+      if (setting === "kill") f.beforeSend(() => f.store.patchSettings({ killSwitch: true }));
+      else if (setting === "approval-mode") f.beforeSend(() => f.store.patchSettings({ mode: "approve" }));
+      else f.afterReview(() => f.setAccount("different"));
+      const order = await f.gate.submit(purchase());
+      assert.equal(order.status, "rejected_risk", setting);
+      assert.equal(f.calls.review, 1, setting);
+      assert.equal(f.calls.placement, 0, setting);
+    }
+  });
+
+  it("durably latches a gap, protects confirmed partials without lowering the floor, and retains the working parent obligation", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    f.setPlacement(async (order) => order.intent.side === "buy" ? "parent-book" : `protect-${f.calls.placement}`);
+    const parent = await f.gate.submit(purchase());
+    assert.equal(parent.status, "submitted");
+    f.setState("parent-book", { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+    f.setWorkingIds(["parent-book"]);
+    f.setPosition(1);
+    await f.gate.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "monitoring");
+    f.setPrice(135); // Bid has gapped below the stop: no price lowering.
+    f.setQuoteTime(() => night - 61_000);
+    await f.gate.tick();
+    assert.equal(f.calls.placement, 1);
+    f.setQuoteTime(() => night - 1_000);
+    f.setSpread(-0.5);
+    await f.gate.tick();
+    assert.equal(f.calls.placement, 1);
+    f.setSpread(0.10);
+    f.setWorkingIds(["parent-book", "unrelated-reserving-order"]);
+    await f.gate.tick();
+    assert.equal(f.calls.placement, 1);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    f.setWorkingIds(["parent-book"]);
+    f.setChangedIds(["parent-book", "manual-round-trip-with-unchanged-balance"]);
+    await f.gate.tick();
+    assert.equal(f.calls.placement, 1);
+    f.setChangedIds(["parent-book"]);
+    await Promise.all([f.gate.tick(), f.gate.tick()]);
+    assert.equal(f.calls.placement, 2);
+    assert.deepEqual(f.calls.tickets.slice(-1).map(({ intent, marketHours }) => [intent.quantity, intent.limitPrice, marketHours]), [[1, 140, "all_day_hours"]]);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
+    f.setState("protect-2", { status: "filled", filledQuantity: 1, averageFillPrice: 140 });
+    f.setPosition(0);
+    const restarted = f.recreateGate();
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "awaiting_fill");
+    assert.equal(f.store.getOrder(parent.id)?.status, "partially_filled");
+    assert.equal((await restarted.submit(purchase())).status, "rejected_risk");
+
+    const regular = Date.parse("2026-12-07T16:00:00Z");
+    f.setNow(regular);
+    f.setWorkingIds([]);
+    f.setQuoteTime(() => regular - 1_000);
+    f.setState("parent-book", { status: "cancelled", filledQuantity: 2, averageFillPrice: 150 });
+    f.setPosition(1);
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.deepEqual(f.calls.tickets.slice(-1).map(({ intent, marketHours }) => [intent.quantity, intent.limitPrice, marketHours]), [[1, 140, "regular_hours"]]);
+    assert.equal(f.calls.placement, 3);
+  });
+
+  it("keeps a cancelled buy reserved until a later same-account read and reopens obligations on a racing fill", async () => {
+    const f = fixture();
+    f.setPosition(0);
+    const parent = await f.gate.submit(purchase());
+    assert.equal(parent.status, "submitted");
+    f.setState("broker-24h-1", { status: "cancelled", filledQuantity: 0, averageFillPrice: undefined });
+    await f.gate.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "awaiting_fill");
+    assert.equal((await f.gate.submit(purchase())).status, "rejected_risk");
+    const next = night + 6 * 60_000;
+    f.setNow(next);
+    f.setState("broker-24h-1", { status: "cancelled", filledQuantity: 1, averageFillPrice: 150 });
+    f.setPosition(1);
+    await f.recreateGate().tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "monitoring");
+    assert.equal(f.store.managedEquity!.get(parent.id)?.terminalVerifiedAt, undefined);
+    assert.equal(f.calls.placement, 1);
+  });
+
+  it("quarantines lost buy and protective sell responses across restart", async () => {
+    const buy = fixture();
+    buy.setPosition(0);
+    buy.setPlacement(async () => { throw new Error("lost buy response after request"); });
+    const unknown = await buy.gate.submit(purchase());
+    assert.equal(unknown.error, BUY_UNCONFIRMED);
+    await buy.recreateGate().tick();
+    assert.equal((await buy.gate.submit(purchase())).status, "rejected_risk");
+    assert.equal(buy.calls.placement, 1);
+
+    const sell = fixture();
+    sell.setPosition(0);
+    sell.setPlacement(async (order) => {
+      if (order.intent.side === "sell") throw new Error("lost sell response after request");
+      return "parent-book";
+    });
+    const parent = await sell.gate.submit(purchase());
+    sell.setState("parent-book", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+    sell.setPosition(2);
+    sell.setPrice(139);
+    await sell.gate.tick();
+    const child = sell.store.ordersSince(night).find((o) => o.intent.side === "sell");
+    assert.equal(child?.error, SELL_UNCONFIRMED);
+    assert.equal(sell.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 2);
+    assert.equal(sell.store.getOrder(parent.id)?.extendedProtection?.state, "unconfirmed");
+    await sell.recreateGate().tick();
+    assert.equal(sell.calls.placement, 2);
+  });
+
+  it("refuses buys on an occupied symbol, fractions, stop orders and unverified holiday hours before review", async () => {
+    const f = fixture();
+    for (const intent of [baseIntent(), { ...sale(), quantity: 1.5 }, { ...sale(), orderType: "stop_limit" as const, stopPrice: 145 }]) {
+      assert.equal((await f.gate.submit(intent)).status, "rejected_risk");
+    }
+    for (const iso of ["2026-12-06T02:00:00Z", "2026-12-24T22:00:00Z", "2026-12-25T13:00:00Z", "2028-01-03T13:00:00Z"]) {
+      f.setNow(Date.parse(iso));
+      assert.equal((await f.gate.submit(sale())).status, "rejected_risk");
+    }
+    assert.equal(f.calls.review, 0);
+    assert.equal(f.calls.placement, 0);
+  });
+});
 
 const optionIntent = (): OrderIntent => ({
   ...baseIntent(), quantity: 1, limitPrice: 1.75,
@@ -522,8 +1319,8 @@ describe("owner-routed orders", () => {
   });
 });
 
-function liveSetup() {
-  const fixture = setup({ mode: "auto" });
+function liveSetup(managedReadOnlyEquities?: AfterHoursEquityAdapter) {
+  const fixture = setup({ mode: "auto", ...(managedReadOnlyEquities ? { managedReadOnlyEquities } : {}) });
   const executions: Array<{ intent: OrderIntent; refId: string }> = [];
   const cancellations: string[] = [];
   const broker = Object.assign(fixture.broker, {
@@ -788,6 +1585,85 @@ describe("harness-held fractional protection", () => {
     assert.equal(sell.status, "submitted", JSON.stringify(sell.verdict));
     assert.equal(f.store.getOrder(held.id)?.status, "cancelled"); assert.equal(f.broker.placeCalls, 1);
   });
+  it("never changes held stops for a plain sell while Robinhood is locked", async () => {
+    const unexpectedScopedCall = async () => assert.fail("regular-hours plain exit must not use the scoped adapter");
+    const readOnlyAdapter = { facts: unexpectedScopedCall, review: unexpectedScopedCall, state: unexpectedScopedCall };
+    for (const mode of ["auto", "approve"] as const) {
+      const f = liveSetup(readOnlyAdapter);
+      const held = await f.gate.submit(f.stop);
+      assert.equal(held.status, "held");
+      f.store.settings.mode = mode;
+      f.broker.placeOrder = async () => { f.broker.placeCalls++; throw new Error("Live trading is locked"); };
+      const submitted = await f.gate.submit({ ...f.stop, orderType: "limit", limitPrice: 149.95, invalidationPrice: 160 });
+      if (mode === "approve") assert.equal(submitted.status, "pending_approval");
+      const stopped = mode === "approve" ? await f.gate.approve(submitted.id) : submitted;
+      assert.equal(stopped.status, "failed");
+      assert.match(stopped.error ?? "", /live trading is locked/i);
+      assert.deepEqual(f.store.getOrder(held.id), held);
+      assert.deepEqual(f.events.filter((event) => event.type === "order" && event.order.id === held.id),
+        [{ type: "order", order: held }]);
+      assert.equal(f.broker.placeCalls, 0);
+      assert.deepEqual(f.cancellations, []);
+    }
+  });
+  it("rechecks controls after the broker review and leaves held stops intact on refusal", async () => {
+    for (const mode of ["auto", "approve"] as const) {
+      for (const changed of ["kill", "off", "disconnect", "close", ...(mode === "auto" ? ["require-tap"] : [])]) {
+        const f = liveSetup();
+        const held = await f.gate.submit(f.stop);
+        assert.equal(held.status, "held");
+        f.store.settings.mode = mode;
+        f.broker.reviewOrder = async () => {
+          f.broker.reviewCalls++;
+          if (changed === "kill") f.store.settings.killSwitch = true;
+          else if (changed === "off") f.store.settings.mode = "off";
+          else if (changed === "disconnect") f.broker.statusState = "needs_auth";
+          else if (changed === "close") f.setNow(Date.UTC(2026, 10, 2, 22));
+          else if (changed === "require-tap") f.store.settings.mode = "approve";
+          return "clean review";
+        };
+        const submitted = await f.gate.submit({ ...f.stop, orderType: "limit", limitPrice: 149.95, invalidationPrice: 160 });
+        if (mode === "approve") assert.equal(submitted.status, "pending_approval");
+        const stopped = mode === "approve" ? await f.gate.approve(submitted.id) : submitted;
+        assert.equal(stopped.status, mode === "approve" && changed === "close" ? "expired" : "failed", changed);
+        assert.equal(f.broker.reviewCalls, 1, changed);
+        assert.equal(f.broker.placeCalls, 0, changed);
+        assert.deepEqual(f.store.getOrder(held.id), held, changed);
+        assert.deepEqual(f.cancellations, [], changed);
+      }
+    }
+  });
+  it("restores the original held stops when a synchronous cancellation subscriber blocks the equity send", async () => {
+    for (const [mode, changed] of [["auto", "kill"], ["approve", "off"], ["approve", "disconnect"]] as const) {
+      const f = liveSetup();
+      const first = await f.gate.submit({ ...f.stop, quantity: 0.3 });
+      const second = await f.gate.submit({ ...f.stop, quantity: 0.4 });
+      assert.equal(first.status, "held");
+      assert.equal(second.status, "held");
+      f.store.patchSettings({ mode });
+      f.setNow(NOW + 1_000);
+      let observedCancellation = false;
+      f.bus.subscribe((event) => {
+        if (event.type !== "order" || event.order.id !== first.id || event.order.status !== "cancelled") return;
+        observedCancellation = true;
+        if (changed === "kill") f.store.patchSettings({ killSwitch: true });
+        else if (changed === "off") f.store.patchSettings({ mode: "off" });
+        else f.broker.statusState = "needs_auth";
+      });
+
+      const submitted = await f.gate.submit({ ...f.stop, orderType: "limit", limitPrice: 149.95, invalidationPrice: 160 });
+      if (mode === "approve") assert.equal(submitted.status, "pending_approval");
+      const refused = mode === "approve" ? await f.gate.approve(submitted.id) : submitted;
+      assert.ok(observedCancellation, changed);
+      assert.equal(refused.status, "failed", changed);
+      assert.match(refused.error ?? "", changed === "disconnect" ? /not connected/i : /controls.*changed/i);
+      assert.equal(f.broker.reviewCalls, 1, changed);
+      assert.equal(f.broker.placeCalls, 0, changed);
+      assert.deepEqual(f.cancellations, [], changed);
+      assert.deepEqual(f.store.getOrder(first.id), first, changed);
+      assert.deepEqual(f.store.getOrder(second.id), second, changed);
+    }
+  });
   it("restores held protection when a sell bid falls below its floor after review", async () => {
     const f = liveSetup();
     const held = await f.gate.submit(f.stop);
@@ -1015,6 +1891,31 @@ describe("order gate", () => {
     setNow(NOW + 24 * 3_600_000);
     const order = await gate.approve(pending.id);
     assert.equal(order.status, "expired");
+    assert.equal(broker.placeCalls, 0);
+  });
+
+  it("expires a regular-hours approval at the scheduled close even if review began before it", async () => {
+    const { gate, broker, setNow } = setup({ mode: "approve" });
+    const pending = await gate.submit(baseIntent());
+    assert.equal(pending.status, "pending_approval");
+    broker.reviewOrder = async () => {
+      setNow(Date.parse("2026-11-02T21:00:00Z")); // 16:00 ET.
+      return "clean review just after close";
+    };
+    assert.equal((await gate.approve(pending.id)).status, "expired");
+    assert.equal(broker.placeCalls, 0);
+  });
+
+  it("expires a regular-hours approval at a known early close before attempting a review", async () => {
+    const { gate, broker, setNow } = setup({ mode: "approve" });
+    const at = Date.parse("2026-11-27T16:00:00Z"); // 11:00 ET Black Friday.
+    setNow(at);
+    broker.quoteValue = { ...baseQuote(), at };
+    const pending = await gate.submit(baseIntent());
+    assert.equal(pending.status, "pending_approval");
+    setNow(Date.parse("2026-11-27T18:00:00Z")); // 13:00 ET.
+    assert.equal((await gate.approve(pending.id)).status, "expired");
+    assert.equal(broker.reviewCalls, 0);
     assert.equal(broker.placeCalls, 0);
   });
 

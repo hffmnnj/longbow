@@ -1,6 +1,8 @@
 <script lang="ts">
   import * as Sheet from "$lib/components/ui/sheet/index.js";
   import OrderCard from "./OrderCard.svelte";
+  import OrderUncertainty from "./OrderUncertainty.svelte";
+  import ExtendedProtection from "./ExtendedProtection.svelte";
   import RiskChecks from "./RiskChecks.svelte";
   import SideBadge from "./SideBadge.svelte";
   import Ticker from "./Ticker.svelte";
@@ -25,7 +27,9 @@
     optionStrike,
     optionTotal,
     optionTypeLabel,
+    extendedProtectionOf,
     orderStatusLabel,
+    orderUncertaintyNote,
   } from "$lib/orders";
   import { harness } from "$lib/store.svelte";
   import { ui } from "$lib/ui.svelte";
@@ -66,7 +70,14 @@
     <div class="pb-safe min-h-0 flex-1 overflow-y-auto p-4">
       {#if !shown}
         <p class="text-muted-foreground text-[13px]">This order is no longer in the recent list.</p>
-      {:else if shown.status === "pending_approval"}
+      {:else}
+        {#if orderUncertaintyNote(shown)}
+          <div class="mb-4"><OrderUncertainty order={shown} /></div>
+        {/if}
+        {#if extendedProtectionOf(shown)}
+          <div class="mb-4"><ExtendedProtection order={shown} /></div>
+        {/if}
+        {#if shown.status === "pending_approval"}
         <OrderCard order={shown} />
       {:else if shownIsOption && shownTicket && shownValidOption}
         {@const t = shownTicket}
@@ -104,7 +115,7 @@
             {/if}
           </dl>
           <p class="leading-relaxed">{shown.intent.thesis}</p>
-          {#if shown.error}<p class="text-destructive">{shown.error}</p>{/if}
+          {#if shown.error && !orderUncertaintyNote(shown)}<p class="text-destructive">{shown.error}</p>{/if}
           {#if shown.review}<p class="text-muted-foreground">{shown.review}</p>{/if}
           <RiskChecks verdict={shown.verdict} />
         </div>
@@ -115,7 +126,7 @@
             <p class="text-muted-foreground mt-0.5">{shownProblem ?? "Contract details are incomplete or malformed."} This ticket shows no share quantity, price, or approval.</p>
           </div>
           <p class="leading-relaxed">{shown.intent.thesis}</p>
-          {#if shown.error}<p class="text-destructive">{shown.error}</p>{/if}
+          {#if shown.error && !orderUncertaintyNote(shown)}<p class="text-destructive">{shown.error}</p>{/if}
           {#if shown.review}<p class="text-muted-foreground">{shown.review}</p>{/if}
           <RiskChecks verdict={shown.verdict} />
         </div>
@@ -135,10 +146,11 @@
             {/if}
           </dl>
           <p class="leading-relaxed">{shown.intent.thesis}</p>
-          {#if shown.error}<p class="text-destructive">{shown.error}</p>{/if}
+          {#if shown.error && !orderUncertaintyNote(shown)}<p class="text-destructive">{shown.error}</p>{/if}
           {#if shown.review}<p class="text-muted-foreground">{shown.review}</p>{/if}
           <RiskChecks verdict={shown.verdict} />
         </div>
+        {/if}
       {/if}
     </div>
   </Sheet.Content>

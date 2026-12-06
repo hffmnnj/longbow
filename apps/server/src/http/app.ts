@@ -8,6 +8,7 @@ import {
   CSRF_HEADER,
   HistoryRangeSchema,
   OrderDecisionSchema,
+  ReconcileEquityOrderSchema,
   SendMessageSchema,
   SettingsPatchSchema,
   type AccountSnapshot,
@@ -33,6 +34,7 @@ import type {
 import type { CyclePoint } from "../scheduler/cycles.ts";
 import type { SystemOneClient } from "../systemone/client.ts";
 import { apkPath, readRelease, regularApk } from "../releases/store.ts";
+import { stockNightSession } from "../market/stock-night.ts";
 
 export interface AppDeps {
   config: Config;
@@ -64,10 +66,25 @@ function modelSpecText(spec: ModelSpec): string {
   return `${spec.provider}/${spec.modelId}#${spec.thinkingLevel}`;
 }
 
+/** Include the next window so a connected client can enter it without a status event at 20:00. */
+function currentOrNextStockNight(calendar: MarketCalendar, market: ReturnType<MarketCalendar["clock"]>) {
+  const current = stockNightSession(market);
+  if (current !== null) return current;
+  let nextMarket = market;
+  // Before the day's night session has ended, nextOpen refers to its trading day;
+  // afterward find the next trading day past even an early close's 20:00 boundary.
+  let candidate = stockNightSession(calendar.clock(nextMarket.nextOpen - 6 * 60 * 60_000));
+  if (candidate !== null && candidate.openedAt > market.now) return candidate;
+  nextMarket = calendar.clock(market.nextClose + 8 * 60 * 60_000);
+  candidate = stockNightSession(calendar.clock(nextMarket.nextOpen - 6 * 60 * 60_000));
+  return candidate !== null && candidate.openedAt > market.now ? candidate : null;
+}
+
 /** Build the full status snapshot every status endpoint and event carries. */
 export async function buildStatus(deps: AppDeps): Promise<StatusResponse> {
   const settings = deps.store.getSettings();
   const market = deps.calendar.clock(deps.clock.now());
+  const night = currentOrNextStockNight(deps.calendar, market);
   const halts = await deps.gate.halts();
   const next = deps.scheduler.next();
   const account = deps.getAccount();
@@ -88,6 +105,7 @@ export async function buildStatus(deps: AppDeps): Promise<StatusResponse> {
     },
     broker: deps.broker.status(),
     market,
+    stockNight: night === null ? null : { tradingDay: night.tradingDay, openedAt: night.openedAt, endsAt: night.endsAt },
     settings,
     ...(deps.systemOne === undefined ? {} : { systemOne: deps.systemOne.status() }),
     liveTrading: deps.config.LIVE_TRADING,
@@ -254,6 +272,18 @@ export function createApp(deps: AppDeps): Hono {
     } catch (error) {
       const message = errorMessage(error);
       return c.json({ error: message }, /not found/i.test(message) ? 404 : 400);
+    }
+  });
+
+  app.post("/api/orders/:id/reconcile-equity", async (c) => {
+    const body: unknown = await c.req.json().catch(() => undefined);
+    const parsed = ReconcileEquityOrderSchema.safeParse(body);
+    if (!parsed.success) return c.json({ error: "Enter the exact Robinhood order ID and confirm it belongs to this submission." }, 400);
+    if (!deps.gate.reconcileEquity) return c.json({ error: "Equity reconciliation is unavailable." }, 503);
+    try {
+      return c.json(await deps.gate.reconcileEquity(c.req.param("id"), parsed.data.brokerOrderId));
+    } catch {
+      return c.json({ error: "Could not verify the exact original Robinhood order. It remains quarantined; do not resubmit." }, 409);
     }
   });
 

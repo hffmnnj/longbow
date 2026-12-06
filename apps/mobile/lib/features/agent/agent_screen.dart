@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:longbow/app/nav.dart';
+import 'package:longbow/app/status/status_text.dart';
 import 'package:longbow/core/core.dart';
 import 'package:longbow/data/data.dart';
 import 'package:longbow/domain/control.dart';
@@ -20,13 +21,6 @@ const _brokerLabels = {
   BrokerState.needsAuth: 'Sign-in needed',
   BrokerState.connecting: 'Connecting',
   BrokerState.error: 'Error',
-};
-
-const _sessionLabels = {
-  MarketSession.regular: 'Market open',
-  MarketSession.pre: 'Pre-market',
-  MarketSession.post: 'After hours',
-  MarketSession.closed: 'Market closed',
 };
 
 const _agentLabels = {
@@ -357,6 +351,7 @@ class _ConnectionsPanel extends ConsumerWidget {
     final broker = status.broker;
     final agent = status.agent;
     final market = status.market;
+    final session = sessionPresentation(market, status.stockNight, now.millisecondsSinceEpoch);
     final dot = switch (broker.state) {
       BrokerState.connected => c.live,
       BrokerState.error => c.destructive,
@@ -399,7 +394,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                   ],
                 ),
               ),
-              KeyValueRow('Market', value: _sessionLabels[market.session]),
+              KeyValueRow('Market', value: session.label),
               KeyValueRow(
                 'Agent',
                 valueWidget: Row(
@@ -454,6 +449,11 @@ class _ConnectionsPanel extends ConsumerWidget {
               ),
             ],
           ),
+          if (session.overnight)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(overnightWindowNote, style: LbText.muted(context, size: 12)),
+            ),
           if (agent.state == AgentState.error && (agent.lastError?.isNotEmpty ?? false))
             Padding(
               padding: const EdgeInsets.only(top: 8),

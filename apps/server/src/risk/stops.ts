@@ -11,7 +11,7 @@ export function isHeldStop(intent: OrderIntent): boolean {
   // Crypto stops rest natively at Robinhood; only fractional shares need the harness to watch them.
   return !intent.longOption && intent.side === "sell" && intent.orderType === "stop_limit" && !Number.isInteger(intent.quantity) && !isCryptoSymbol(intent.symbol);
 }
-export interface StopDeps { broker: TradingBroker; store: Store; clock: Clock; calendar: MarketCalendar; bus: EventBus; log?: Logger }
+export interface StopDeps { broker: TradingBroker; store: Store; clock: Clock; calendar: MarketCalendar; bus: EventBus; log?: Logger; syncOrder?: (order: OrderRecord) => boolean }
 export function orderChanged(deps: Pick<StopDeps, "store" | "clock" | "bus">, order: OrderRecord): void {
   deps.bus.publish({ type: "order", order });
   const entry = deps.store.addJournal({ at: deps.clock.now(), action: order.intent.side, symbol: order.intent.symbol,
@@ -20,7 +20,8 @@ export function orderChanged(deps: Pick<StopDeps, "store" | "clock" | "bus">, or
   deps.bus.publish({ type: "journal", entry });
 }
 export async function syncOrders(deps: StopDeps): Promise<void> {
-  for (const order of deps.store.ordersSince(0).filter((o) => !o.intent.longOption && o.brokerOrderId && ["submitted", "partially_filled", "triggering"].includes(o.status))) {
+  for (const order of deps.store.ordersSince(0).filter((o) => !o.intent.longOption && o.brokerOrderId &&
+     ["submitted", "partially_filled", "triggering"].includes(o.status) && (deps.syncOrder?.(o) ?? true))) {
     try {
       const patch = await deps.broker.orderState(order.brokerOrderId!, order.intent.symbol);
       if (patch.status !== order.status || patch.filledQuantity !== order.filledQuantity || patch.averageFillPrice !== order.averageFillPrice) {
@@ -33,17 +34,18 @@ export async function cancelOrder(deps: StopDeps, id: string): Promise<OrderReco
   const order = deps.store.getOrder(id);
   if (!order) throw new Error(`unknown order ${id}`);
   if (order.intent.longOption) throw new Error("Options orders use contract-specific cancellation");
-  if (order.status === "held") {
-    const cancelled = deps.store.updateOrder(id, { status: "cancelled", updatedAt: deps.clock.now() });
-    orderChanged(deps, cancelled);
-    return cancelled;
-  }
+  if (order.status === "held") return cancelHeldStop(deps, order);
   if (!order.brokerOrderId || !["submitted", "partially_filled"].includes(order.status)) throw new Error(`order ${id} is not cancellable`);
   await deps.broker.cancelOrder(order.brokerOrderId, order.intent.symbol);
   // A cancellation request can race a fill: only the broker can confirm the final state.
   const updated = deps.store.updateOrder(id, { ...await deps.broker.orderState(order.brokerOrderId, order.intent.symbol), updatedAt: deps.clock.now() });
   orderChanged(deps, updated);
   return updated;
+}
+export function cancelHeldStop(deps: Pick<StopDeps, "store" | "clock" | "bus">, order: OrderRecord): OrderRecord {
+  const cancelled = deps.store.updateOrder(order.id, { status: "cancelled", updatedAt: deps.clock.now() });
+  orderChanged(deps, cancelled);
+  return cancelled;
 }
 /** Native crypto stop orders resting at Robinhood for a symbol. They lock the coins until cancelled. */
 export function restingCryptoStops(store: Store, symbol: string): OrderRecord[] {

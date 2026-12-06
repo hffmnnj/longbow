@@ -2,6 +2,8 @@
   import { isCryptoSymbol, type OrderStatus } from "@rh/shared";
   import * as Collapsible from "$lib/components/ui/collapsible/index.js";
   import Empty from "./Empty.svelte";
+  import OrderUncertainty from "./OrderUncertainty.svelte";
+  import ExtendedProtection from "./ExtendedProtection.svelte";
   import RiskChecks from "./RiskChecks.svelte";
   import SideBadge from "./SideBadge.svelte";
   import Ticker from "./Ticker.svelte";
@@ -23,7 +25,9 @@
     optionStrike,
     optionTotal,
     optionTypeLabel,
+    isAfterHoursOrder,
     orderStatusLabel,
+    orderUncertaintyNote,
   } from "$lib/orders";
   import { useScope } from "$lib/scope";
   import { cn } from "$lib/utils.js";
@@ -56,6 +60,8 @@
       {@const opt = isOptionIntent(o.intent) ? o.intent.longOption : undefined}
       {@const optValid = isValidOptionIntent(o.intent)}
       {@const optProblem = isOptionIntent(o.intent) ? optionProblem(o.intent) : undefined}
+      {@const uncertainty = orderUncertaintyNote(o)}
+      {@const afterHoursSending = !opt && o.status === "triggering" && !o.error && isAfterHoursOrder(o)}
       <li>
         <Collapsible.Root>
           <Collapsible.Trigger class="hover:bg-muted/50 flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors">
@@ -87,7 +93,7 @@
             </span>
             <span
               class={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", style(o.status))}
-              title={o.status === "held" && !opt ? (isCryptoSymbol(o.intent.symbol) ? "Watched by the harness around the clock" : "Watched by the harness every minute during market hours") : o.status === "triggering" && opt ? "The placement attempt may or may not have reached Robinhood" : undefined}
+              title={o.status === "held" && !opt ? (isCryptoSymbol(o.intent.symbol) ? "Watched by the harness around the clock" : "Watched by the harness every minute during market hours") : uncertainty ? "Submission unconfirmed: verify it in Robinhood; do not retry" : afterHoursSending ? "Sending in progress" : o.status === "triggering" && opt ? "The placement attempt may or may not have reached Robinhood" : undefined}
             >
               {orderStatusLabel(o)}
             </span>
@@ -113,6 +119,8 @@
               {:else if opt}
                 <p class="text-destructive text-[12.5px]">{optProblem ?? "Contract details are incomplete or malformed."} This ticket shows no share quantity, price, or approval.</p>
               {/if}
+              <OrderUncertainty order={o} />
+              <ExtendedProtection order={o} />
               <p class="leading-relaxed">{o.intent.thesis}</p>
               <RiskChecks verdict={o.verdict} />
               {#if o.review}
@@ -121,7 +129,7 @@
                   <p class="text-muted-foreground text-[12.5px] leading-relaxed whitespace-pre-wrap">{o.review}</p>
                 </div>
               {/if}
-              {#if o.error}<p class="text-destructive text-[12.5px]">{o.error}</p>{/if}
+              {#if o.error && !uncertainty}<p class="text-destructive text-[12.5px]">{o.error}</p>{/if}
               {#if o.brokerOrderId}<p class="num text-muted-foreground text-[11.5px]">Broker order {o.brokerOrderId}</p>{/if}
             </div>
           </Collapsible.Content>

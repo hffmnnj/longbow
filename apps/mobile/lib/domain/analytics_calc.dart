@@ -326,7 +326,10 @@ const Map<OrderStatus, String> orderOutcomeLabel = {
   OrderStatus.partiallyFilled: 'Partly filled',
   OrderStatus.submitted: 'Working',
   OrderStatus.held: 'Stop held',
-  OrderStatus.triggering: 'Stop firing',
+  // Aggregate counts arrive keyed by wire status only, so this bucket
+  // cannot split a regular stop firing from an after-hours send;
+  // per-order surfaces use orderStatusLabel for the precise state.
+  OrderStatus.triggering: 'Stop firing or sending',
   OrderStatus.pendingApproval: 'Awaiting approval',
   OrderStatus.rejectedRisk: 'Blocked by risk',
   OrderStatus.rejectedUser: 'Rejected by you',

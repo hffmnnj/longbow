@@ -317,9 +317,18 @@ export interface OrderRecord {
   filledQuantity?: number;
   averageFillPrice?: number;
   error?: string;
+  /** Best-effort Longbow protection, not a native broker stop. */
+  extendedProtection?: {
+    state: "awaiting_fill" | "monitoring" | "triggered" | "unconfirmed" | "complete";
+    triggerPrice: number;
+    limitFloor: number;
+    remainingShares: number;
+    checkedAt?: number;
+  };
 }
 
 export const OrderDecisionSchema = z.object({ reason: z.string().max(500).optional() });
+export const ReconcileEquityOrderSchema = z.strictObject({ brokerOrderId: z.string().uuid(), confirmed: z.literal(true) });
 export type OrderDecision = z.infer<typeof OrderDecisionSchema>;
 
 // ---------------------------------------------------------------------------
@@ -489,6 +498,8 @@ export interface StatusResponse {
   systemOne?: SystemOneStatus;
   broker: BrokerStatus;
   market: MarketClock;
+  /** Current or next scheduled overnight research window, not proof of routing or symbol eligibility. */
+  stockNight?: { tradingDay: string; openedAt: number; endsAt: number } | null;
   settings: Settings;
   account: AccountSnapshot | null;
   halts: HaltReason[];

@@ -90,6 +90,45 @@ function optionOrderRecord(overrides?: Partial<OrderRecord>): OrderRecord {
   });
 }
 
+const PROTECTION_PAUSED =
+  "Contingent protection is paused by trading controls. Confirmed shares may be unprotected while it is paused.";
+const PROTECTION_UNAVAILABLE =
+  "Fresh quotes, pinned-account inventory, or verified order state unavailable; contingent protection may be inactive.";
+
+/** A filled managed 24-hour parent buy carrying local protection. */
+function managedParentRecord(overrides?: Partial<OrderRecord>): OrderRecord {
+  return orderRecord({
+    status: "filled",
+    filledQuantity: 2,
+    brokerOrderId: "broker-parent-1",
+    intent: { ...orderRecord().intent, symbol: "NVDA", side: "buy", quantity: 2, limitPrice: 150 },
+    verdict: {
+      approved: true,
+      isExit: false,
+      checks: [{ rule: "market_hours_24h", ok: true, detail: "Robinhood 24 Hour Market" }],
+    },
+    extendedProtection: {
+      state: "monitoring",
+      triggerPrice: 140,
+      limitFloor: 140,
+      remainingShares: 2,
+      checkedAt: NOW,
+    },
+    ...overrides,
+  });
+}
+
+function afterHoursEquityRecord(overrides?: Partial<OrderRecord>): OrderRecord {
+  return orderRecord({
+    verdict: {
+      approved: true,
+      isExit: false,
+      checks: [{ rule: "market_hours_24h", ok: true, detail: "Robinhood 24 Hour Market" }],
+    },
+    ...overrides,
+  });
+}
+
 function statusResponse(
   halts: StatusResponse["halts"] = [],
   agentState: StatusResponse["agent"]["state"] = "idle",
@@ -221,6 +260,377 @@ describe("push notifier", () => {
     assert.equal(submitted.tag, "order-o1");
     assert.match(submitted.body, /Submitted to the broker; not filled/);
     assert.doesNotMatch(submitted.title, /Bought|Sold/);
+  });
+
+  it("pages one after-hours approval for a strategy order without an owner message", async () => {
+    const pending = afterHoursEquityRecord({
+      id: "o-after-pending",
+      status: "pending_approval",
+      intent: { ...orderRecord().intent, symbol: "XLE", side: "sell", quantity: 3, limitPrice: 95.5 },
+    });
+    // A general pending order with neither an owner message nor the after-hours marker stays silent.
+    bus.publish({ type: "order", order: orderRecord({ id: "o-general-pending", status: "pending_approval" }) });
+    bus.publish({ type: "order", order: pending, simRunId: "sim1" });
+    await flush();
+    assert.equal(push.payloads.length, 0);
+
+    bus.publish({ type: "order", order: pending });
+    bus.publish({ type: "order", order: pending });
+    nowMs += 61_000;
+    bus.publish({ type: "order", order: pending });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const alert = push.payloads[0];
+    assert.ok(alert);
+    assert.equal(alert.title, "After-hours order awaiting approval");
+    assert.equal(alert.tag, "order-o-after-pending-approval");
+    assert.equal(alert.url, "/?order=o-after-pending");
+    assert.match(alert.body, /sell 3 XLE/);
+    assert.match(alert.body, /\$95\.50/);
+    assert.match(alert.body, /limit/);
+    assert.doesNotMatch(alert.body, /submitted|filled|sent/i);
+  });
+
+  it("keeps owner and option approval precedence over after-hours approval notices", async () => {
+    const ownerOption = optionOrderRecord({ id: "o-owner-option", ownerMessageId: "owner-1" });
+    const afterHoursOption = optionOrderRecord({
+      id: "o-after-option",
+      verdict: {
+        approved: true,
+        isExit: false,
+        checks: [{ rule: "market_hours_24h", ok: true, detail: "Robinhood 24 Hour Market" }],
+      },
+    });
+    const afterHoursOwner = afterHoursEquityRecord({
+      id: "o-after-owner",
+      status: "pending_approval",
+      ownerMessageId: "owner-1",
+      intent: { ...orderRecord().intent, symbol: "NVDA", side: "buy", quantity: 2, limitPrice: 187.42 },
+    });
+    bus.publish({ type: "order", order: ownerOption });
+    bus.publish({ type: "order", order: afterHoursOption });
+    bus.publish({ type: "order", order: afterHoursOwner });
+    await flush();
+    assert.equal(push.payloads.length, 3);
+    assert.equal(push.payloads[0]?.title, "Option order awaiting approval");
+    assert.equal(push.payloads[0]?.tag, "order-o-owner-option-approval");
+    assert.equal(push.payloads[1]?.title, "Option order awaiting approval");
+    assert.equal(push.payloads[1]?.tag, "order-o-after-option-approval");
+    assert.equal(push.payloads[2]?.title, "Owner order awaiting approval");
+    assert.equal(push.payloads[2]?.tag, "order-o-after-owner-approval");
+    assert.match(push.payloads[2]?.body ?? "", /buy 2 NVDA/);
+    for (const payload of push.payloads) {
+      assert.doesNotMatch(payload?.title ?? "", /After-hours order awaiting approval/);
+    }
+  });
+
+  it("pages one uncertain after-hours buy submission and warns unverified fills cannot be protected", async () => {
+    const claim = afterHoursEquityRecord({
+      id: "o-after-buy",
+      status: "triggering",
+      intent: { ...orderRecord().intent, symbol: "NVDA", side: "buy", quantity: 2, limitPrice: 187.42 },
+    });
+    bus.publish({ type: "order", order: claim, simRunId: "sim1" });
+    bus.publish({ type: "order", order: claim });
+    await flush();
+    assert.equal(push.payloads.length, 0);
+
+    const uncertain = { ...claim, error: "placement timed out before a broker response" };
+    bus.publish({ type: "order", order: uncertain });
+    bus.publish({ type: "order", order: uncertain });
+    nowMs += 61_000;
+    bus.publish({ type: "order", order: uncertain });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const alert = push.payloads[0];
+    assert.ok(alert);
+    assert.equal(alert.title, "After-hours submission uncertain");
+    assert.equal(alert.tag, "order-o-after-buy-uncertain");
+    assert.equal(alert.url, "/?order=o-after-buy");
+    assert.match(alert.body, /buy 2 NVDA/);
+    assert.match(alert.body, /limit \$187\.42/);
+    assert.match(alert.body, /submission unconfirmed/);
+    assert.match(alert.body, /may have accepted or filled/);
+    assert.match(alert.body, /do not retry/);
+    assert.match(alert.body, /Unverified fills cannot be protected/);
+    assert.doesNotMatch(alert.body, /Remaining shares may be unprotected/);
+    assert.match(alert.body, /placement timed out/);
+  });
+
+  it("pages one uncertain after-hours sell submission and warns remaining shares may be unprotected", async () => {
+    const claim = afterHoursEquityRecord({
+      id: "o-night-sell",
+      status: "triggering",
+      intent: { ...orderRecord().intent, symbol: "XLE", side: "sell", quantity: 3, limitPrice: 95.5 },
+    });
+    bus.publish({ type: "order", order: claim });
+    await flush();
+    assert.equal(push.payloads.length, 0);
+
+    const uncertain = { ...claim, error: "broker response lost" };
+    bus.publish({ type: "order", order: uncertain });
+    nowMs += 61_000;
+    bus.publish({ type: "order", order: uncertain });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const alert = push.payloads[0];
+    assert.ok(alert);
+    assert.equal(alert.title, "After-hours submission uncertain");
+    assert.equal(alert.tag, "order-o-night-sell-uncertain");
+    assert.equal(alert.url, "/?order=o-night-sell");
+    assert.match(alert.body, /sell 3 XLE/);
+    assert.match(alert.body, /limit \$95\.50/);
+    assert.match(alert.body, /submission unconfirmed/);
+    assert.match(alert.body, /do not retry/);
+    assert.match(alert.body, /Remaining shares may be unprotected\./);
+    assert.doesNotMatch(alert.body, /cannot be protected/);
+  });
+
+  it("marks after-hours submitted equities as Order submitted and not filled, never Bought or Sold", async () => {
+    const sell = afterHoursEquityRecord({
+      id: "o-after-sell",
+      intent: { ...orderRecord().intent, symbol: "XLE", side: "sell", quantity: 3, limitPrice: 95.5 },
+    });
+    bus.publish({ type: "order", order: sell });
+    bus.publish({ type: "order", order: sell });
+    nowMs += 61_000;
+    bus.publish({ type: "order", order: sell });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const submittedSell = push.payloads[0];
+    assert.ok(submittedSell);
+    assert.equal(submittedSell.title, "Order submitted");
+    assert.equal(submittedSell.tag, "order-o-after-sell");
+    assert.equal(submittedSell.url, "/?order=o-after-sell");
+    assert.match(submittedSell.body, /sell 3 XLE/);
+    assert.match(submittedSell.body, /\$95\.50/);
+    assert.match(submittedSell.body, /not filled/);
+    assert.doesNotMatch(submittedSell.title, /Bought|Sold/);
+    assert.doesNotMatch(submittedSell.body, /Bought|Sold/);
+
+    const buy = afterHoursEquityRecord({
+      id: "o-after-buy-submitted",
+      intent: { ...orderRecord().intent, symbol: "NVDA", side: "buy", quantity: 0.62, limitPrice: 187.42 },
+    });
+    bus.publish({ type: "order", order: buy });
+    await flush();
+    assert.equal(push.payloads.length, 2);
+    const submittedBuy = push.payloads[1];
+    assert.ok(submittedBuy);
+    assert.equal(submittedBuy.title, "Order submitted");
+    assert.match(submittedBuy.body, /buy 0\.62 NVDA/);
+    assert.match(submittedBuy.body, /\$187\.42/);
+    assert.match(submittedBuy.body, /not filled/);
+    assert.doesNotMatch(submittedBuy.title, /Bought|Sold/);
+    assert.doesNotMatch(submittedBuy.body, /Bought|Sold/);
+  });
+
+  it("keeps crypto submitted notices unchanged even with a 24h-market check", async () => {
+    bus.publish({
+      type: "order",
+      order: afterHoursEquityRecord({
+        id: "o-crypto",
+        intent: { ...orderRecord().intent, symbol: "BTC-USD", side: "buy", quantity: 0.5, limitPrice: 65000 },
+      }),
+    });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const submitted = push.payloads[0];
+    assert.ok(submitted);
+    assert.equal(submitted.title, "Bought 0.5 BTC-USD");
+    assert.equal(submitted.tag, "order-o-crypto");
+  });
+
+  it("pages once when filled managed protection degrades to unconfirmed/paused and dedupes repeats", async () => {
+    const degraded = managedParentRecord({
+      id: "o-prot-filled",
+      status: "filled",
+      error: PROTECTION_PAUSED,
+      extendedProtection: { state: "unconfirmed", triggerPrice: 140, limitFloor: 140, remainingShares: 2, checkedAt: NOW },
+    });
+    bus.publish({ type: "order", order: degraded, simRunId: "sim1" });
+    bus.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    const alert = push.payloads[0];
+    assert.ok(alert);
+    assert.equal(alert.title, "Equity protection degraded");
+    assert.equal(alert.tag, "order-o-prot-filled-protection-1");
+    assert.equal(alert.url, "/?order=o-prot-filled");
+    assert.match(alert.body, /NVDA/);
+    assert.match(alert.body, /2 shares remaining/);
+    assert.match(alert.body, /paused by trading controls/);
+    assert.match(alert.body, /Check the position in Robinhood/);
+    assert.match(alert.body, /do not assume a protective sale will execute/);
+    assert.match(alert.body, /best-effort, not guaranteed/);
+    assert.doesNotMatch(alert.body, /broker-parent-1/);
+    assert.doesNotMatch(alert.title + alert.tag + alert.url, /broker-parent-1/);
+
+    bus.publish({ type: "order", order: degraded });
+    nowMs += 61_000;
+    bus.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+
+    const changed = {
+      ...degraded,
+      error: PROTECTION_UNAVAILABLE,
+      extendedProtection: { ...degraded.extendedProtection!, checkedAt: NOW + 61_000 },
+    };
+    bus.publish({ type: "order", order: changed });
+    await flush();
+    assert.equal(push.payloads.length, 2);
+    assert.equal(push.payloads[1]?.tag, "order-o-prot-filled-protection-2");
+    assert.match(push.payloads[1]?.body ?? "", /contingent protection may be inactive/);
+  });
+
+  it("pages partial, monitoring and triggered managed degradations carrying unavailable or risk-denied errors", async () => {
+    bus.publish({
+      type: "order",
+      order: managedParentRecord({
+        id: "o-prot-partial",
+        status: "partially_filled",
+        filledQuantity: 1,
+        error: PROTECTION_UNAVAILABLE,
+        extendedProtection: { state: "unconfirmed", triggerPrice: 140, limitFloor: 140, remainingShares: 1, checkedAt: NOW },
+      }),
+    });
+    bus.publish({
+      type: "order",
+      order: managedParentRecord({
+        id: "o-prot-stale",
+        status: "filled",
+        error: PROTECTION_UNAVAILABLE,
+        extendedProtection: { state: "monitoring", triggerPrice: 140, limitFloor: 140, remainingShares: 3, checkedAt: NOW - 30 * 60_000 },
+      }),
+    });
+    bus.publish({
+      type: "order",
+      order: managedParentRecord({
+        id: "o-prot-risk",
+        status: "filled",
+        error: "Contingent protection paused by risk controls (day_trades). Confirmed shares may be unprotected.",
+        extendedProtection: { state: "triggered", triggerPrice: 140, limitFloor: 140, remainingShares: 2, checkedAt: NOW },
+      }),
+    });
+    bus.publish({
+      type: "order",
+      order: managedParentRecord({
+        id: "o-prot-new-error",
+        status: "filled",
+        error: "A future protection check failed.",
+        extendedProtection: { state: "triggered", triggerPrice: 140, limitFloor: 140, remainingShares: 2, checkedAt: NOW },
+      }),
+    });
+    await flush();
+    assert.equal(push.payloads.length, 4);
+    assert.deepEqual(push.payloads.map((payload) => payload.tag), [
+      "order-o-prot-partial-protection-1",
+      "order-o-prot-stale-protection-1",
+      "order-o-prot-risk-protection-1",
+      "order-o-prot-new-error-protection-1",
+    ]);
+    for (const payload of push.payloads) assert.equal(payload.title, "Equity protection degraded");
+    assert.match(push.payloads[0]?.body ?? "", /1 share remaining/);
+    assert.match(push.payloads[1]?.body ?? "", /3 shares remaining/);
+    assert.match(push.payloads[1]?.body ?? "", /contingent protection may be inactive/);
+    assert.match(push.payloads[2]?.body ?? "", /paused by risk controls \(day_trades\)/);
+    assert.match(push.payloads[3]?.body ?? "", /future protection check failed/);
+  });
+
+  it("re-alerts after recovery to monitoring and after completion when protection degrades again", async () => {
+    const degraded = managedParentRecord({
+      id: "o-prot-recover",
+      status: "filled",
+      error: PROTECTION_PAUSED,
+      extendedProtection: { state: "unconfirmed", triggerPrice: 140, limitFloor: 140, remainingShares: 2, checkedAt: NOW },
+    });
+    bus.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    assert.equal(push.payloads[0]?.tag, "order-o-prot-recover-protection-1");
+
+    const recovery = { ...degraded, extendedProtection: { ...degraded.extendedProtection!, state: "monitoring" as const, checkedAt: NOW + 1_000 } };
+    delete recovery.error;
+    bus.publish({ type: "order", order: recovery });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+
+    // No clock advance: a new episode must not be swallowed by the per-tag debounce.
+    bus.publish({ type: "order", order: degraded });
+    bus.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push.payloads.length, 2);
+    assert.equal(push.payloads[1]?.tag, "order-o-prot-recover-protection-2");
+
+    const complete = { ...degraded, extendedProtection: { ...degraded.extendedProtection!, state: "complete" as const, remainingShares: 0 } };
+    delete complete.error;
+    bus.publish({ type: "order", order: complete });
+    bus.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push.payloads.length, 3);
+    assert.equal(push.payloads[2]?.tag, "order-o-prot-recover-protection-3");
+  });
+
+  it("keeps healthy, regular and pre-fill triggering orders off the protection-degraded path", async () => {
+    bus.publish({ type: "order", order: orderRecord({ id: "o-regular-filled", status: "filled" }) });
+    bus.publish({ type: "order", order: managedParentRecord({ id: "o-prot-healthy" }) });
+    bus.publish({
+      type: "order",
+      order: managedParentRecord({
+        id: "o-prot-complete",
+        extendedProtection: { state: "complete", triggerPrice: 140, limitFloor: 140, remainingShares: 0, checkedAt: NOW },
+      }),
+    });
+    await flush();
+    assert.equal(push.payloads.length, 0);
+
+    const triggeringParent = managedParentRecord({
+      id: "o-prot-triggering",
+      status: "triggering",
+      error: "Buy submission unconfirmed: Robinhood may have accepted or filled it; Longbow cannot protect an unverified fill. Do not resubmit. Check Robinhood and reconcile.",
+      extendedProtection: { state: "unconfirmed", triggerPrice: 140, limitFloor: 140, remainingShares: 2, checkedAt: NOW },
+    });
+    bus.publish({ type: "order", order: triggeringParent });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    assert.equal(push.payloads[0]?.title, "After-hours submission uncertain");
+    assert.equal(push.payloads[0]?.tag, "order-o-prot-triggering-uncertain");
+    assert.doesNotMatch(push.payloads[0]?.title ?? "", /protection degraded/i);
+
+    const child = orderRecord({
+      id: "o-child-sell",
+      status: "triggering",
+      intent: { ...orderRecord().intent, symbol: "NVDA", side: "sell", quantity: 2, limitPrice: 140 },
+      verdict: { approved: true, isExit: true, checks: [{ rule: "market_hours_24h", ok: true, detail: "Robinhood 24 Hour Market" }] },
+      error: "Protective sale unconfirmed: Robinhood may have accepted or filled it. Do not resubmit. Check Robinhood and reconcile.",
+    });
+    bus.publish({ type: "order", order: child });
+    await flush();
+    assert.equal(push.payloads.length, 2);
+    assert.equal(push.payloads[1]?.title, "After-hours submission uncertain");
+    assert.equal(push.payloads[1]?.tag, "order-o-child-sell-uncertain");
+    assert.match(push.payloads[1]?.body ?? "", /Remaining shares may be unprotected\./);
+    for (const payload of push.payloads) assert.doesNotMatch(payload.title, /protection degraded/i);
+  });
+
+  it("alerts on the first degraded replay seen by a fresh notifier and dedupes repeats", async () => {
+    const bus2 = createEventBus();
+    const push2 = fakePush();
+    const stop = startNotifier({ bus: bus2, push: push2, log });
+    const degraded = managedParentRecord({
+      id: "o-prot-startup",
+      status: "partially_filled",
+      error: PROTECTION_UNAVAILABLE,
+      extendedProtection: { state: "monitoring", triggerPrice: 140, limitFloor: 140, remainingShares: 1, checkedAt: NOW - 30 * 60_000 },
+    });
+    bus2.publish({ type: "order", order: degraded });
+    bus2.publish({ type: "order", order: degraded });
+    await flush();
+    assert.equal(push2.payloads.length, 1);
+    assert.equal(push2.payloads[0]?.title, "Equity protection degraded");
+    assert.equal(push2.payloads[0]?.tag, "order-o-prot-startup-protection-1");
+    stop();
   });
 
   it("sends once for a submitted order and again on failure", async () => {

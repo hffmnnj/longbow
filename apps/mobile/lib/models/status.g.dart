@@ -35,6 +35,12 @@ const _$SystemOneStateEnumMap = {
   SystemOneState.unconfigured: 'unconfigured',
 };
 
+StockNight _$StockNightFromJson(Map<String, dynamic> json) => StockNight(
+  tradingDay: json['tradingDay'] as String,
+  openedAt: (json['openedAt'] as num).toInt(),
+  endsAt: (json['endsAt'] as num).toInt(),
+);
+
 StatusResponse _$StatusResponseFromJson(Map<String, dynamic> json) =>
     StatusResponse(
       agent: AgentStatus.fromJson(json['agent'] as Map<String, dynamic>),
@@ -43,6 +49,9 @@ StatusResponse _$StatusResponseFromJson(Map<String, dynamic> json) =>
           : SystemOneStatus.fromJson(json['systemOne'] as Map<String, dynamic>),
       broker: BrokerStatus.fromJson(json['broker'] as Map<String, dynamic>),
       market: MarketClock.fromJson(json['market'] as Map<String, dynamic>),
+      stockNight: json['stockNight'] == null
+          ? null
+          : StockNight.fromJson(json['stockNight'] as Map<String, dynamic>),
       settings: Settings.fromJson(json['settings'] as Map<String, dynamic>),
       account: json['account'] == null
           ? null

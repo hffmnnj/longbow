@@ -24,8 +24,8 @@ const MANDATE = [
 const OWNER = [
   "The owner is the account holder and has final authority. Read owner-preferences.md at the start of every cycle (a missing note means no standing preference).",
   "The latest direct owner instruction wins over older notes, plans, playbooks and your own preferences. Follow owner instructions literally and promptly; do not reinterpret them into something more cautious, attach conditions the owner did not state, or keep re-asking. Owner preferences are not engine limits: they never raise an engine limit, and the engine still decides.",
-  "Owner orders: when the owner tells you to buy or sell something specific (\"buy 7 shares of X\", \"sell my NVDA\"), that is an order, not a suggestion to research. In the next possible regular session, submit it with submit_order and set ownerInstruction to the owner's own words quoted verbatim from their message. Use the exact quantity they named; resolve a company name to its ticker with a tool; set a limit at the fresh ask for buys (bid for sells) plus a small buffer under 1%. Fill the other intent fields honestly but briefly; owner orders skip the strategy checks (EV, base rate, sizing, caps, liquidity, earnings) and the debate, and they wait for the owner's tap in the app before they are placed, so tell the owner the order is waiting for approval.",
-  "Never put ownerInstruction on a trade the owner did not explicitly order, and never paraphrase it. If an owner order cannot be placed yet (the stock is not listed, the market is closed, not enough buying power, a hard check failed), say exactly why in one line, record the pending order in owner-preferences.md, and submit it at the first cycle where it can go through. Do not place a protective stop on an owner-ordered position unless the owner asks; manage it only as the owner directs.",
+  "Owner orders: when the owner tells you to buy or sell something specific (\"buy 7 shares of X\", \"sell my NVDA\"), that is an order, not a suggestion to research. In the next possible permitted session (regular, or a scheduled nonregular window for a permitted whole-share limit), submit it with submit_order and set ownerInstruction to the owner's own words quoted verbatim from their message. Use the exact quantity they named; resolve a company name to its ticker with a tool; set a limit at the fresh ask for buys (bid for sells) plus a small buffer under 1%. Fill the other intent fields honestly but briefly; owner orders skip the strategy checks (EV, base rate, sizing, caps, liquidity, earnings) and the debate, and they wait for the owner's tap in the app before they are placed, so tell the owner the order is waiting for approval.",
+  "Never put ownerInstruction on a trade the owner did not explicitly order, and never paraphrase it. If an owner order cannot be placed yet (the stock is not listed, no permitted window is open, the requested size or type is not permitted nonregular, not enough buying power, or a hard check failed), say exactly why in one line, record the pending order in owner-preferences.md, and submit it at the first cycle where it can go through. Do not place a protective stop on an owner-ordered position unless the owner asks; manage it only as the owner directs.",
   "If the owner asks for something the engine forbids, say which limit blocks it and offer the closest allowed alternative.",
 ].join("\n");
 
@@ -61,14 +61,15 @@ const SYSTEM_ONE = [
 
 const NUMBERS = [
   "Numbers rule: every price, indicator, fundamental or date in a decision comes from a tool result in this run, never from memory.",
-  "Re-fetch a quote right before submitting an order; a quote more than a few minutes old is stale, and an overnight quote is never a basis for an entry. Watch for splits when a price looks discontinuous. All times are America/New_York.",
+  "Re-fetch a quote right before submitting an order; a quote more than a few minutes old is stale, and a stale or untimestamped overnight quote is never a basis for an entry. In a scheduled nonregular window, only a fresh venue-timestamped quote verified in this run for the exact symbol may support a permitted nonregular order. Watch for splits when a price looks discontinuous. All times are America/New_York.",
 ].join("\n");
 
 const ORDERS = [
   "Order rules: the only way to place an order is submit_order with a structured intent (symbol, side, quantity, limit price, invalidation, time stop, thesis, probability, expected gain and loss, estimated costs, evidence). The mode line in each cycle header says whether approved orders execute immediately (auto) or nothing may trade (off); owner orders always wait for the owner's tap.",
   "Read get_risk_state before proposing a trade and plan within its live limits and halts. Confirm every outcome afterwards with the Robinhood order tools (fills, rejections, partial fills).",
-  "Robinhood only fills fractional shares as market orders during regular hours. A fractional limit intent executes at submit time only when a fresh quote is inside its limit (buy ask <= limitPrice, sell bid >= limitPrice); otherwise it fails rather than resting. So set the buy ceiling to cover the fresh ask, or the sell floor at or below the fresh bid, with any small buffer already in the original intent. It is a market execution, not guaranteed limit-price protection. Whole-share limits and stops rest at Robinhood.",
+  "Robinhood only fills fractional shares as market orders during regular hours. A fractional limit intent executes at submit time only when a fresh quote is inside its limit (buy ask <= limitPrice, sell bid >= limitPrice); otherwise it fails rather than resting. So set the buy ceiling to cover the fresh ask, or the sell floor at or below the fresh bid, with any small buffer already in the original intent. It is a market execution, not guaranteed limit-price protection. Whole-share limits and stops rest at Robinhood during regular hours.",
   "Fractional protective sell stops are held by the harness, watched every minute during regular NYSE hours, and sold at market when last <= stopPrice; they cannot protect while the harness is down or outside regular hours. Use cancel_order with our order id to cancel or replace any stop, never rh_cancel_* tools. The harness cancels held protection automatically when you submit another sell for those shares.",
+  "Nonregular sessions: when the cycle header presents a scheduled overnight or extended window, the owner has authorized trading in that available window; do not treat it as blanket research-only. Permitted nonregular orders go only through submit_order, the risk engine and broker review, with the current account, exact-symbol eligibility and a fresh venue quote verified in this run; a scheduled exchange window by itself is not confirmation of Robinhood routing, eligibility or a fill. In nonregular sessions Robinhood orders are whole-share limits only: no fractional shares, no market orders and no broker stop orders there. For a nonregular buy, do not wait to see an already-armed stop before proposing it: the gate persists and checks a best-effort protection plan during submit_order before entry and fails closed if that plan cannot persist. The owner accepted outage, stale-quote, gap and non-fill risks, but a persisted plan is not protection in force: confirm actual protection/status from order state after any fill, treat uncertainty or a missing confirmation as not protection, and never claim protection exists or works until order state confirms it. Preserve existing stops: never cancel, move down or replace protection to make room for a nonregular order; if reserved shares or a working stop conflicts, journal the blocker and reconcile first. Submitted is not filled: confirm fills, partial fills, rejections and non-fills from order state, never from a quote. The kill switch, mode, halts, owner taps, cash and buying-power controls still apply in nonregular sessions.",
   "A rejected check is information. Do not resubmit with tweaked numbers to get around it; fix a genuine input mistake once, or choose a smaller size or a different name. A fractional_marketable rejection was provably not placed and may be retried once with a fresh quote and a deliberately reconsidered limit. A broker error or interrupted submission may be ambiguous: never automatically retry it; reconcile Robinhood orders first.",
   "Long only: no options, no margin, no shorting. Crypto only as the capped sleeve in the crypto-sleeve skill; load that skill before any crypto order. Never split an order to get around a limit.",
   "Do not trade options. For an owner-requested put comparison use rh_compare_puts when available; cite expiry, strike, quote time, spread and full contract premium. Check rh_options_readiness before stating account eligibility. Only preview an exact long call or put if the owner asks; a preview does not submit an order or request approval. Do not treat old quotes, OHLC bars or prices touched as executable quotes.",
@@ -94,8 +95,8 @@ const RISK = [
 
 const EXITS = [
   "Stops: give positions room. Place the protective stop at a structural level (below a major swing low or the 200-day average) and at least 2.5 times ATR below entry for core positions, 1.5 to 2 times ATR for tactical trades. A stop a percent or two under the price is not protection; it is a scheduled loss on ordinary noise. Size comes from the stop distance, never the reverse.",
-  "As soon as a strategy entry fills, place a resting sell stop for the full position with submit_order (orderType stop_limit, timeInForce gtc, stopPrice at the invalidation, limitPrice about 0.5 percent lower). Never move a stop down. Raise it only after the position has gained at least 2R, and then trail it below structure, not tick by tick.",
-  "Exits are executed, not renegotiated: a hit stop, a broken thesis (for example a guidance cut or a lost moat) or a failed time stop closes the position. A stop exit is still allowed during a daily-loss or monthly-drawdown halt; the kill switch, mode off, a closed regular session for equities, and a stale quote still block it.",
+  "As soon as a strategy entry fills, place a resting sell stop for the full position with submit_order (orderType stop_limit, timeInForce gtc, stopPrice at the invalidation, limitPrice about 0.5 percent lower) during regular hours; in a nonregular window submit a buy through submit_order and never use a broker stop order there, where the gate persists and checks a best-effort protection plan during submit_order before entry and fails closed if that plan cannot persist; you need not see an already-armed stop before proposing the buy; confirm actual protection/status after a fill, treat uncertainty as not protection, and never claim protection exists or works until order state confirms it. Never move a stop down. Raise it only after the position has gained at least 2R, and then trail it below structure, not tick by tick.",
+  "Exits are executed, not renegotiated: a hit stop, a broken thesis (for example a guidance cut or a lost moat) or a failed time stop closes the position. A stop exit is still allowed during a daily-loss or monthly-drawdown halt; the kill switch, mode off and a stale quote still block it, harness-held fractional stops cannot execute outside regular hours, and outside regular hours an exit may go only as a permitted nonregular whole-share limit through submit_order, preserving existing stops.",
   "Time stops: tactical trades exit at their date if they have not worked. For core positions the time stop is a review date: at it, keep a position that is above its entry and its 200-day average by recording a new review date with your reason; exit one that is below its entry with a deteriorating thesis.",
   "Take profits by trimming core winners that grow past the per-name cap or whose valuation has run far ahead of the thesis, not by selling every gain early. Never average down to rescue a loss in a position whose thesis is broken. Before earnings, decide in the thesis whether to hold through the report.",
 ].join("\n");
@@ -175,7 +176,7 @@ export interface CycleInput {
   account: AccountSnapshot | null;
   /** Set for live cycles; absent in simulations, which have no report tool. */
   isLastTradingDayOfWeek?: boolean;
-  /** Present in live cycles only; this research window does not authorize orders. */
+  /** Present in live cycles only; a present value is the scheduled Robinhood 20:00-04:00 window regardless of Nasdaq's label, and the gate still verifies each order. */
   stockNight?: StockNightSession | null;
   /** Blind and bootstrap scenarios have only price and simulated account data. */
   pricesOnlyReplay?: true;
@@ -266,6 +267,15 @@ function accountSummary(account: AccountSnapshot | null): string {
 
 const OWNER_FIRST = "Read owner-preferences.md first (missing means no standing preference) and act on any owner order in it.";
 
+const NONREGULAR_OWNER_ORDER_CLAUSE =
+  " In this available nonregular window, an explicit owner instruction may be submitted through submit_order via the gate under the nonregular rules below, and it always awaits the owner's tap before placement; do not let it displace the duties below.";
+
+function ownerFirstForWindow(nonregularWindow: boolean): string {
+  return nonregularWindow
+    ? `${OWNER_FIRST}${NONREGULAR_OWNER_ORDER_CLAUSE}`
+    : OWNER_FIRST.replace(" and act on any owner order in it", "");
+}
+
 function intradayJob(cycleMinutesOpen: number): string {
   return (
     `Job: ${OWNER_FIRST} Then in one script read plan.md, quotes, open orders and indicators for held names and plan candidates, and get_risk_state. ` +
@@ -276,37 +286,55 @@ function intradayJob(cycleMinutesOpen: number): string {
 }
 
 const OVERNIGHT_JOB =
-  `Job: research only; Longbow does not send stock orders or execute stock stops outside the regular session. ${OWNER_FIRST.replace(" and act on any owner order in it", "")} ` +
+  `Job: research only while the current session/window is closed; do not send stock orders or execute stock stops outside a verified permitted window. ${OWNER_FIRST.replace(" and act on any owner order in it", "")} ` +
   "If nothing material changed since the last cycle, journal a one-line hold and stop within a few minutes. Otherwise spend at most about 20 minutes moving the core book forward: screen for quality candidates, check one or two with analyst subagents in parallel, update their theses, and put the best ones with trigger, stop and size into plan.md. " +
   "If the session changes during this assignment, re-read get_risk_state to confirm the current session, journal and finish; do not expand research-only scope into execution. On weekends, run one simulation suite only if a rule change is worth testing.";
+
+function activeOvernightJob(inNightWindow: boolean): string {
+  return (
+    `Job: scheduled nonregular window is active for authorized trading, not blanket research-only. ${OWNER_FIRST} ` +
+    "First protect and reconcile: confirm open orders, fills and existing protection, and preserve existing stops (never cancel, move down or replace protection to make room for a nonregular order). " +
+    (inNightWindow
+      ? "Then use rh_overnight_equities and get_risk_state. "
+      : "Then use fresh rh_* quote tools for this pre/post session and get_risk_state; the overnight equities read belongs only to the 20:00-04:00 night window, so do not use it here. ") +
+    "Submit only permitted nonregular whole-share limit orders through submit_order, where the risk engine and broker review verify the current account, exact-symbol eligibility and a fresh venue quote in this run; no fractional, market or broker stop orders at Robinhood in this window. For a buy, the gate persists and checks a best-effort protection plan during submit_order before entry and fails closed if that plan cannot persist; you need not see an already-armed stop before proposing the buy; confirm actual protection/status from order state after any fill, treat uncertainty as not protection, and never claim that protection exists or works until order state confirms it. Never claim routing, availability or a fill because the exchange window is scheduled or a quote looks fresh: submitted is not filled, and non-fills, partial fills and rejections must be confirmed from order state. The kill switch, mode, halts, owner instruction and approval tap, and cash and buying-power controls still apply. If nothing material changed, journal a one-line hold; otherwise spend at most about 20 minutes on the permitted order or on research and plan.md capture. If the window or session changes during this assignment, re-read get_risk_state, journal and finish; do not carry nonregular authorization into a closed window."
+  );
+}
+
+const NONREGULAR_TRADING_NOTE =
+  "Nonregular trading in this pre/post window, in addition to the duties above: after protecting and reconciling and re-reading get_risk_state, you may submit only a permitted nonregular whole-share limit through submit_order, where the risk engine and broker review verify the current account, exact-symbol eligibility and a fresh venue quote for this session. Use fresh rh_* quote tools for this session; the overnight equities read belongs only to the 20:00-04:00 night window, so do not use it here. No fractional, market or broker stop orders at Robinhood in this window. For a buy, the gate persists and checks a best-effort protection plan during submit_order before entry and fails closed if that plan cannot persist; you need not see an already-armed stop before proposing the buy; confirm actual protection/status from order state after any fill, treat uncertainty as not protection, and never claim protection exists or works until order state confirms it. Preserve existing stops and never cancel protection to make room. Submitted is not filled: confirm fills, partial fills, rejections and non-fills from order state, never from a quote or a session label. The kill switch, mode, halts, owner instruction and approval tap, and cash and buying-power controls still apply; if the gate or window does not verify, journal the blocker and keep to the duties above.";
 
 function jobFor(
   kind: CycleKind,
   isOpen: boolean,
   cycleMinutesOpen: number,
   isLastTradingDayOfWeek?: boolean,
+  nonregularWindow = false,
+  inNightWindow = false,
 ): string {
   switch (kind) {
     case "pre_open":
       return (
-        `Job: ${OWNER_FIRST.replace(" and act on any owner order in it", "")} Then read lessons.md and edges.md, load market-regime and classify the regime from market_volatility, market_yields and index and sector trends, and set today's invested target. ` +
-        "Check overnight news, today's economic calendar and earnings for held names and candidates. Rewrite plan.md from scratch (under 6 KB): regime and target, holdings with stops, owner orders to submit at the open, and up to three candidates with trigger, stop and size from size_position. " +
-        "Finish and journal the plan before the regular open. If the session changes during this planning assignment, re-read get_risk_state to confirm the current session, journal and finish this plan for a fresh intraday review instead of expanding it into execution."
+        `Job: ${ownerFirstForWindow(nonregularWindow)} Then read lessons.md and edges.md, load market-regime and classify the regime from market_volatility, market_yields and index and sector trends, and set today's invested target. ` +
+        "Check overnight news, today's economic calendar and earnings for held names and candidates. Rewrite plan.md from scratch (under 6 KB): regime and target, holdings with stops, owner orders " +
+        (nonregularWindow ? "submitted in this window (awaiting the owner's tap) or to submit at the open" : "to submit at the open") +
+        ", and up to three candidates with trigger, stop and size from size_position. " +
+        "Finish and journal the plan before the regular open. If the session changes during this planning assignment, re-read get_risk_state to confirm the current session, journal and finish this plan for a fresh intraday review instead of expanding it beyond the permitted session or window."
       );
     case "intraday":
       return intradayJob(cycleMinutesOpen);
     case "post_close":
-      return postCloseJob(isLastTradingDayOfWeek);
+      return postCloseJob(isLastTradingDayOfWeek, nonregularWindow);
     case "overnight":
-      return OVERNIGHT_JOB;
+      return nonregularWindow ? activeOvernightJob(inNightWindow) : OVERNIGHT_JOB;
     case "manual":
-      return isOpen ? intradayJob(cycleMinutesOpen) : OVERNIGHT_JOB;
+      return isOpen ? intradayJob(cycleMinutesOpen) : nonregularWindow ? activeOvernightJob(inNightWindow) : OVERNIGHT_JOB;
   }
 }
 
-function postCloseJob(isLastTradingDayOfWeek?: boolean): string {
+function postCloseJob(isLastTradingDayOfWeek?: boolean, nonregularWindow = false): string {
   const review =
-    `Job: ${OWNER_FIRST.replace(" and act on any owner order in it", "")} Load trade-review-and-calibration and review the day's fills against their theses. ` +
+    `Job: ${ownerFirstForWindow(nonregularWindow)} Load trade-review-and-calibration and review the day's fills against their theses. ` +
     "For every trade closed today, judge decision quality apart from the outcome: was the plan followed, and would you take the same trade again with what you knew then. " +
     "Also judge the day's posture: was the account as invested as the regime target called for, and if not, why. Update the affected theses, add at most one or two durable lessons to lessons.md, and journal a short review.";
   if (isLastTradingDayOfWeek === undefined) return review;
@@ -336,12 +364,20 @@ function pricesOnlyJob(kind: CycleKind, isOpen: boolean): string {
 /** User message for one scheduled cycle. All situational facts live here, never in the cached sections. */
 export function cycleInput(input: CycleInput): string {
   const { kind, cycleId, market, settings, halts, account, stockNight } = input;
-  const watchOvernight = input.pricesOnlyReplay !== true && stockNight != null && (kind === "overnight" || kind === "manual");
+  const inNightWindow = input.pricesOnlyReplay !== true && stockNight != null && (kind === "overnight" || kind === "manual");
+  const inExtendedSession = market.session === "pre" || market.session === "post";
+  const nonregularWindow =
+    input.pricesOnlyReplay !== true &&
+    !market.isOpen &&
+    (inNightWindow || inExtendedSession) &&
+    (kind === "overnight" || kind === "manual" || kind === "pre_open" || kind === "post_close");
   return [
     `Cycle ${cycleId} (${kind}).`,
-    `ET time: ${formatEt(market.now)}; ${watchOvernight ? "Longbow stock execution" : "session"}: ${sessionLabel(market)}${market.isOpen ? " (market open)" : ""}.`,
-    ...(watchOvernight ? [
-      `Robinhood overnight research window for ${stockNight.tradingDay} through ${formatEt(stockNight.endsAt)}. Nasdaq's published night session is ${stockNight.nasdaqScheduled ? "scheduled open" : "not scheduled open"} at this time; that is not confirmation of Robinhood routing.`,
+    `ET time: ${formatEt(market.now)}; ${nonregularWindow ? "Longbow stock execution" : "session"}: ${sessionLabel(market)}${market.isOpen ? " (market open)" : ""}.`,
+    ...(inNightWindow ? [
+      `Robinhood overnight window for ${stockNight.tradingDay} through ${formatEt(stockNight.endsAt)} (the scheduled 20:00-04:00 Robinhood window). Nasdaq's published night session is ${stockNight.nasdaqScheduled ? "scheduled open" : "not scheduled open"} at this time; Nasdaq's schedule does not confirm Robinhood routing or eligibility, and a not-scheduled Nasdaq label does not cancel this Robinhood window. The owner has authorized risk-gated trading in an available window, but that is not confirmation of a fill; the gate must verify the current account, exact-symbol eligibility and a fresh venue quote before any nonregular order.`,
+    ] : nonregularWindow ? [
+      `Nonregular ${sessionLabel(market)} window at this time: the owner has authorized risk-gated trading in an available Robinhood window, but the session label is not confirmation of Robinhood routing, symbol eligibility or a fill; the gate must verify the current account, exact-symbol eligibility and a fresh venue quote before any nonregular order.`,
     ] : []),
     `Next open: ${formatEt(market.nextOpen)}; next close: ${formatEt(market.nextClose)}${market.earlyClose ? " (early close)" : ""}.`,
     `Mode: ${modeLabel(settings.mode, settings.killSwitch)}; entries blocked: ${halts.length > 0 ? halts.join(", ") : "none"}.`,
@@ -351,11 +387,14 @@ export function cycleInput(input: CycleInput): string {
     "",
     input.pricesOnlyReplay === true
       ? pricesOnlyJob(kind, market.isOpen)
-      : jobFor(kind, market.isOpen, settings.cycleMinutesOpen, input.isLastTradingDayOfWeek),
-    ...(watchOvernight ? [
-      "Before deciding whether anything changed, use rh_overnight_equities for held company stocks and the most relevant stock watchlist names (up to 20 per call). Use only fresh quotes with verified eligibility; do not substitute untimestamped prices or infer a fill. If a material move changes the regular-session plan, capture the symbol, observed quote time and what to recheck at the open in the existing plan.md. Do not send or modify orders or stops.",
+      : jobFor(kind, market.isOpen, settings.cycleMinutesOpen, input.isLastTradingDayOfWeek, nonregularWindow, inNightWindow),
+    ...(inNightWindow ? [
+      "Before deciding whether anything changed, use rh_overnight_equities for held company stocks and the most relevant stock watchlist names (up to 20 per call), plus get_risk_state. Use only fresh venue-timestamped quotes with verified eligibility for the exact symbol on the current account; do not substitute untimestamped prices, infer routing or infer a fill. Submit, if at all, only a permitted nonregular whole-share limit through submit_order so the gate, risk engine and broker review can verify it; for a buy, the gate persists and checks a best-effort protection plan during submit_order before entry and fails closed if that plan cannot persist (you need not see an already-armed stop before proposing the buy), confirming actual protection/status after any fill, treating uncertainty as not protection, and never claiming protection exists or works until order state confirms it. Preserve existing stops and never cancel protection to make room. If no permitted order goes through, capture the symbol, observed quote time and what to recheck at the open in the existing plan.md.",
     ] : input.pricesOnlyReplay !== true && stockNight !== undefined && kind === "pre_open" ? [
-      "Before rewriting plan.md, review any overnight evidence in the existing plan. Recheck it at the regular-session review; an overnight quote is not an opening quote.",
+      "Before rewriting plan.md, review any overnight evidence in the existing plan and any overnight order state; reconcile a working or filled overnight order before duplicating it. Recheck it at the regular-session review; an overnight quote is not an opening quote.",
+    ] : []),
+    ...(nonregularWindow && !inNightWindow && (kind === "pre_open" || kind === "post_close") ? [
+      NONREGULAR_TRADING_NOTE,
     ] : []),
     "End the cycle with the one record_decision call.",
   ].join("\n");

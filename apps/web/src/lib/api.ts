@@ -57,6 +57,7 @@ export interface Api {
   orders(limit?: number): Promise<OrderRecord[]>;
   approve(id: string): Promise<OrderRecord | void>;
   reject(id: string, reason?: string): Promise<OrderRecord | void>;
+  reconcileEquity(id: string, brokerOrderId: string): Promise<OrderRecord>;
   settings(): Promise<Settings>;
   patchSettings(patch: SettingsPatch): Promise<Settings | void>;
   connectUrl(): Promise<ConnectResponse>;
@@ -183,6 +184,8 @@ export const realApi: Api = {
   approve: (id) => request("POST", `/api/orders/${encodeURIComponent(id)}/approve`, {}),
   reject: (id, reason) =>
     request("POST", `/api/orders/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
+  reconcileEquity: (id, brokerOrderId) =>
+    request("POST", `/api/orders/${encodeURIComponent(id)}/reconcile-equity`, { brokerOrderId, confirmed: true }),
   settings: () => request("GET", "/api/settings"),
   patchSettings: (patch) => request("PATCH", "/api/settings", patch),
   connectUrl: () => request("GET", "/api/robinhood/connect"),

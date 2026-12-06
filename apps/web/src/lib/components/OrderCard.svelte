@@ -3,6 +3,8 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import RiskChecks from "./RiskChecks.svelte";
+  import OrderUncertainty from "./OrderUncertainty.svelte";
+  import ExtendedProtection from "./ExtendedProtection.svelte";
   import MiniChart from "./MiniChart.svelte";
   import SideBadge from "./SideBadge.svelte";
   import Ticker from "./Ticker.svelte";
@@ -10,7 +12,9 @@
   import { clock } from "$lib/clock.svelte";
   import {
     expectedValuePct,
+    extendedProtectionOf,
     fractionalQuoteLabel,
+    isPendingAfterHoursBuy,
     isOptionIntent,
     isValidOptionIntent,
     notional,
@@ -40,7 +44,9 @@
   const ticket = $derived(i.longOption);
   const validOption = $derived(isValidOptionIntent(i));
   const problem = $derived(isOption ? optionProblem(i) : undefined);
-  const approveBlocked = $derived(busy || harness.status?.settings.killSwitch || problem != null);
+  const pendingProtectionTerms = $derived(isPendingAfterHoursBuy(order) ? extendedProtectionOf(order) : undefined);
+  const missingProtectionTerms = $derived(isPendingAfterHoursBuy(order) && pendingProtectionTerms === undefined);
+  const approveBlocked = $derived(busy || harness.status?.settings.killSwitch || problem != null || missingProtectionTerms);
   const cardLabel = $derived(
     isOption && ticket && validOption
       ? `${optionSideLabel(ticket)} ${ticket.contracts} ${ticket.symbol} ${usd(optionStrike(ticket))} ${ticket.contractType}`
@@ -218,6 +224,17 @@
   {/if}
 
   <RiskChecks verdict={order.verdict} />
+
+  <OrderUncertainty {order} />
+
+  <ExtendedProtection {order} />
+
+  {#if missingProtectionTerms}
+    <div class="border-destructive/30 bg-destructive/5 rounded-md border px-2.5 py-2" role="note" aria-label="Approval blocked: proposed protection terms missing">
+      <p class="text-[12.5px] leading-relaxed font-medium">Approval blocked: no proposed local protection terms.</p>
+      <p class="text-muted-foreground mt-0.5 text-[12.5px] leading-relaxed">This after-hours buy has no trigger and sell floor on its ticket. Longbow will not approve unknown stop terms; the proposed terms must be bound to the ticket first.</p>
+    </div>
+  {/if}
 
   {#if rejecting}
     <form

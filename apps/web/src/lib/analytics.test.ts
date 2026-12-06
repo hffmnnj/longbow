@@ -202,6 +202,9 @@ describe("stops and heat", () => {
 
 describe("orderOutcomes", () => {
   it("lists non-zero statuses largest first with plain labels", () => {
+    expect(orderOutcomes({ triggering: 2 })).toEqual([
+      { status: "triggering", label: "Stop firing or sending", count: 2 },
+    ]);
     expect(orderOutcomes({ filled: 3, rejected_risk: 5, failed: 0 })).toEqual([
       { status: "rejected_risk", label: "Blocked by risk", count: 5 },
       { status: "filled", label: "Filled", count: 3 },

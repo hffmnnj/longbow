@@ -104,6 +104,14 @@ export function createMockApi(): Api {
       emit({ type: "order", order: next });
       return next;
     },
+    reconcileEquity: async (id, brokerOrderId) => {
+      const o = orders.find((x) => x.id === id);
+      if (!o) throw new Error("Order not found on the mock server");
+      const next = { ...o, status: "submitted" as const, updatedAt: Date.now(), brokerOrderId, error: undefined };
+      orders = orders.map((x) => (x.id === id ? next : x));
+      emit({ type: "order", order: next });
+      return next;
+    },
     reject: async (id) => {
       const o = orders.find((x) => x.id === id);
       if (!o) return;
