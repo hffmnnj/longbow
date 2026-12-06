@@ -4,8 +4,10 @@
 
 - Nasdaq's scheduled 23/5 launch and Robinhood's existing 24 Hour Market are
   distinct. The earlier #140 release provided overnight research only, not execution.
-- The account-specific session and quote validation, order and protection
-  lifecycle, and coordinated client status are implemented and verified locally.
+- PR #142 was merged and deployed as `1a05a18`; Android 1.0.5 (build 6) was
+  published. Account-specific session and quote validation, order and protection
+  lifecycle, and coordinated client status were verified locally and the live
+  service, scheduled-window status and broker connection were read back.
   The owner authorized agent trading throughout the available
   sessions after disclosure of best-effort local overnight protection. No test
   trades or live-control changes.
@@ -20,8 +22,8 @@
   local stop-cancellation control race was fixed and independently retested.
   Live-session broker acceptance remains untested. Existing unpinned stop
   reservations cannot safely be shared with a new order without broker-backed
-  reservation or a proven exclusive-account contract. Next: PR and deploy the
-  verified safe coverage, then read it back on the target without test trades.
+  reservation or a proven exclusive-account contract. Verify live-session
+  behavior through normal operation, without placing engineering test trades.
 - Separate safety follow-up: a regular-hours broker placement exception after
   review is currently recorded as failed even when the broker may have accepted
   it; the regular identical-retry guard does not quarantine that case. Add
