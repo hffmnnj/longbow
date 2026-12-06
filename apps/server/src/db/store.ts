@@ -10,7 +10,7 @@ import {
   type Report,
   type ReportKind,
 } from "@rh/shared";
-import type { Clock, OptionApprovalReceipt, Store } from "../ports.ts";
+import type { Clock, ManagedEquityClaim, OptionApprovalReceipt, Store } from "../ports.ts";
 import { summarizeReport } from "../reports/ids.ts";
 
 /**
@@ -59,6 +59,15 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
       account_pin TEXT NOT NULL,
       approval_id TEXT NOT NULL,
       UNIQUE (account_pin, approval_id)
+    );
+    CREATE TABLE IF NOT EXISTS after_hours_equity_pins (
+      order_id TEXT PRIMARY KEY REFERENCES orders(id),
+      account_pin TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS managed_equity_claims (
+      order_id TEXT PRIMARY KEY REFERENCES orders(id),
+      ref_id TEXT NOT NULL UNIQUE,
+      body TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS owner_messages (
       id TEXT PRIMARY KEY,
@@ -147,6 +156,18 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
     ...(row["order_id"] != null ? { orderId: row["order_id"] as string } : {}),
     ...(row["regime"] != null ? { regime: row["regime"] as string } : {}),
   });
+
+  function transaction<T>(work: () => T): T {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = work();
+      db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
 
   return {
     getSettings,
@@ -239,6 +260,61 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
       save(orderId, receipt) {
         db.prepare("INSERT INTO option_approval_receipts (order_id, account_pin, approval_id) VALUES (?, ?, ?)")
           .run(orderId, receipt.accountPin, receipt.approvalId);
+      },
+    },
+
+    afterHoursEquityPins: {
+      get(orderId) {
+        const row = db.prepare("SELECT account_pin FROM after_hours_equity_pins WHERE order_id = ?").get(orderId);
+        return row?.account_pin as string | undefined;
+      },
+      save(orderId, accountPin) {
+        db.prepare("INSERT INTO after_hours_equity_pins (order_id, account_pin) VALUES (?, ?)").run(orderId, accountPin);
+      },
+    },
+    managedEquity: {
+      get(orderId) {
+        const row = db.prepare("SELECT body FROM managed_equity_claims WHERE order_id = ?").get(orderId);
+        return row ? JSON.parse(row.body as string) as ManagedEquityClaim : undefined;
+      },
+      list() {
+        return (db.prepare("SELECT body FROM managed_equity_claims").all() as { body: string }[])
+          .map(({ body }) => JSON.parse(body) as ManagedEquityClaim);
+      },
+      claim(order, claim) {
+        return transaction(() => {
+          const row = db.prepare(selectOrder).get(order.id);
+          if (order.id !== claim.orderId || order.status !== "pending_approval" || row?.body !== JSON.stringify(order)) {
+            throw new Error("Managed equity order changed before claim");
+          }
+          db.prepare("INSERT INTO managed_equity_claims (order_id, ref_id, body) VALUES (?, ?, ?)")
+            .run(order.id, claim.refId, JSON.stringify(claim));
+          const claimed: OrderRecord = { ...order, status: "triggering" };
+          db.prepare("UPDATE orders SET body = ? WHERE id = ?").run(JSON.stringify(claimed), order.id);
+          return claimed;
+        });
+      },
+      apply(orderId, patch, parent, terminal) {
+        function replace(id: string, changes: typeof patch) {
+          const row = db.prepare(selectOrder).get(id);
+          if (!row) throw new Error("Managed equity order is missing");
+          const current = JSON.parse(row.body as string) as OrderRecord;
+          const updated = { ...current, ...changes, id, createdAt: current.createdAt };
+          db.prepare("UPDATE orders SET body = ? WHERE id = ?").run(JSON.stringify(updated), id);
+          return updated;
+        }
+        return transaction(() => {
+          if (patch.brokerOrderId !== undefined &&
+              db.prepare("SELECT id FROM orders WHERE id <> ? AND json_extract(body, '$.brokerOrderId') = ?")
+                .get(orderId, patch.brokerOrderId)) throw new Error("Broker order reference is already attributed");
+          const order = replace(orderId, patch);
+          if (parent) replace(parent.id, parent.patch);
+          if (terminal !== undefined) {
+            db.prepare("UPDATE managed_equity_claims SET body = json_patch(body, ?) WHERE order_id = ?")
+              .run(JSON.stringify(terminal), orderId);
+          }
+          return order;
+        });
       },
     },
 

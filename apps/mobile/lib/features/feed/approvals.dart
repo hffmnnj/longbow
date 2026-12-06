@@ -201,7 +201,7 @@ class _RecentRow extends StatelessWidget {
                     style: LbText.number(context, size: 12.5, weight: FontWeight.w400, color: c.mutedForeground),
                   ),
                 ),
-                Flexible(child: StatusChip(orderStatusLabel(order), tone: orderStatusTone(order.status), showIcon: false)),
+                Flexible(child: StatusChip(orderStatusLabel(order), tone: orderStatusToneFor(order), showIcon: false)),
               ],
             ),
           ),

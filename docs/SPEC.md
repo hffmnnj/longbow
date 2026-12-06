@@ -1,5 +1,26 @@
 # Robinhood Harness: spec
 
+## Extended equity sessions — December 6, 2026
+
+Goal: support the actual Robinhood equity sessions around Nasdaq's 23/5 launch,
+without treating a published exchange schedule as evidence of broker eligibility or routing.
+
+Acceptance: the dedicated account's eligible whole-share limit orders use the correct
+session and pass the existing risk, owner-approval, broker review and live-trading controls;
+unknown eligibility, stale venue quotes, unsupported order types and uncertain session
+boundaries fail closed. Recheck evidence and controls before a broker effect, preserve
+per-order idempotency and reconcile ambiguous outcomes. Do not cancel or weaken protection
+for existing or residual shares. The owner has authorized agent trading throughout the
+available sessions after disclosure that overnight buys require best-effort local protection:
+persist protection before sending an entry, handle partial fills and recovery, and report
+outages, stale quotes, handoff gaps and non-fills honestly. A synthetic stop cannot guarantee
+execution and is not a broker-native overnight stop. Pending approvals have a correct session-aware expiry.
+Web and Android must describe session availability and its restrictions consistently;
+regular-session clocks, historical simulations, options and crypto keep their semantics.
+Verify boundary, holiday, freshness, approval, stop and race cases without test orders;
+independently review and safely deploy with live read-back. Disclose any functionality
+that cannot be safely supported or observed.
+
 ## Goal
 
 A 24/7 agentic trading harness for the user's Robinhood MCP trading account. A durable Pi agent

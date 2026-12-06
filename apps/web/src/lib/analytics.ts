@@ -235,7 +235,10 @@ export const ORDER_OUTCOME_LABEL: Record<OrderStatus, string> = {
   partially_filled: "Partly filled",
   submitted: "Working",
   held: "Stop held",
-  triggering: "Stop firing",
+  // Aggregate counts arrive keyed by wire status only, so this bucket cannot
+  // split a regular stop firing from an after-hours send; per-order
+  // surfaces use orderStatusLabel for the precise state.
+  triggering: "Stop firing or sending",
   pending_approval: "Awaiting approval",
   rejected_risk: "Blocked by risk",
   rejected_user: "Rejected by you",

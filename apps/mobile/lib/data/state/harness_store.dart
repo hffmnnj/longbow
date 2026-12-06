@@ -689,6 +689,32 @@ class HarnessStore extends Notifier<HarnessState> {
     _toasts.add(ToastEvent(tone: tone, title: title));
   }
 
+  /// Reconciles an unconfirmed after-hours order against the exact
+  /// Robinhood order ID the owner entered. Throws ApiError so the sheet
+  /// can show 409/503 inline. On success the returned order replaces the
+  /// local copy immediately. Busy-guarded: one request at a time,
+  /// never auto-retried.
+  Future<OrderRecord?> reconcileEquity(String id, String brokerOrderId) async {
+    final api = _api;
+    if (api == null) throw const ApiError(0, 'Not connected');
+    final key = 'reconcile:$id';
+    if (state.busy[key] ?? false) {
+      throw const ApiError(0, 'Reconciliation is already in progress for this order');
+    }
+    _update(state.copyWith(busy: {...state.busy, key: true}));
+    try {
+      final order = await api.reconcileEquity(id, brokerOrderId.trim());
+      if (order != null) {
+        _update(state.copyWith(
+          feed: state.feed.copyWith(orders: upsertOrder(state.feed.orders, order)),
+        ));
+      }
+      return order;
+    } finally {
+      _update(state.copyWith(busy: {...state.busy, key: false}));
+    }
+  }
+
   Future<void> reject(String id, [String? reason]) async {
     await _run('order:$id', (api) => api.reject(id, reason?.trim()),
         'Could not reject the order');

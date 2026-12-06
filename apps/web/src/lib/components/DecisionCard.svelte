@@ -6,7 +6,8 @@
   import { ArrowRight01Icon, Cancel01Icon, FlashIcon, Tick02Icon } from "$lib/icons";
   import { clock } from "$lib/clock.svelte";
   import { ago } from "$lib/format";
-  import { ruleName, STATUS_LABEL } from "$lib/orders";
+  import { orderStatusLabel, ruleName } from "$lib/orders";
+  import OrderUncertainty from "./OrderUncertainty.svelte";
   import { openOrder } from "$lib/ui.svelte";
   import { cn } from "$lib/utils.js";
 
@@ -69,6 +70,10 @@
     </ul>
   {/if}
 
+  {#if order}
+    <OrderUncertainty {order} />
+  {/if}
+
   <footer class="flex flex-wrap items-center gap-2">
     {#if order}
       <span
@@ -89,13 +94,13 @@
           type="button"
           class="text-primary hover:bg-primary/10 -my-1 inline-flex min-h-8 items-center gap-1 rounded px-1.5 text-[12px] font-medium"
           onclick={() => openOrder(order.id)}
-          aria-label={`Open order: ${STATUS_LABEL[order.status]}`}
+          aria-label={`Open order: ${orderStatusLabel(order)}`}
         >
-          {STATUS_LABEL[order.status]}
+          {orderStatusLabel(order)}
           <Icon icon={ArrowRight01Icon} class="size-3" />
         </button>
       {:else}
-        <span class="text-muted-foreground text-[12px]">{STATUS_LABEL[order.status]}</span>
+        <span class="text-muted-foreground text-[12px]">{orderStatusLabel(order)}</span>
       {/if}
     {:else if entry.orderId}
       <span class="text-muted-foreground text-[12px]">Order no longer in the recent list</span>

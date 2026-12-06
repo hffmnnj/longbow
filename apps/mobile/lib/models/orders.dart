@@ -62,6 +62,21 @@ enum OptionContractType {
   put,
 }
 
+// Unknown protection states decode through the lenient reader below to
+// absent (no protection section), never to a confident monitoring claim.
+enum ExtendedProtectionState {
+  @JsonValue('awaiting_fill')
+  awaitingFill,
+  @JsonValue('monitoring')
+  monitoring,
+  @JsonValue('triggered')
+  triggered,
+  @JsonValue('unconfirmed')
+  unconfirmed,
+  @JsonValue('complete')
+  complete,
+}
+
 // Unknown ticket sides read as buy-to-open; response-only, the app never submits from this.
 enum OptionTicketSide {
   @JsonValue('buy-to-open')
@@ -142,6 +157,53 @@ LongOptionTicket? _longOptionFromJson(Object? json) {
     return LongOptionTicket.fromJson(json);
   } catch (_) {
     return _invalidLongOption;
+  }
+}
+
+/// Best-effort Longbow local protection for an extended-hours order.
+/// Never a broker-native stop; [checkedAt] is epoch ms when Longbow last
+/// checked, absent on older payloads.
+@JsonSerializable(createToJson: false)
+class ExtendedProtection {
+  const ExtendedProtection({
+    required this.state,
+    required this.triggerPrice,
+    required this.limitFloor,
+    required this.remainingShares,
+    this.checkedAt,
+  });
+
+  factory ExtendedProtection.fromJson(Map<String, dynamic> json) =>
+      _$ExtendedProtectionFromJson(json);
+
+  @JsonKey(unknownEnumValue: ExtendedProtectionState.unconfirmed)
+  final ExtendedProtectionState state;
+  final double triggerPrice;
+  final double limitFloor;
+  final double remainingShares;
+  final int? checkedAt;
+}
+
+/// Lenient protection reader: absent stays absent so older records parse;
+/// an unknown state or malformed number also decodes to absent instead of
+/// throwing or inventing a monitoring claim.
+ExtendedProtection? _extendedProtectionFromJson(Object? json) {
+  if (json == null) return null;
+  if (json is! Map<String, dynamic>) return null;
+  const known = {'awaiting_fill', 'monitoring', 'triggered', 'unconfirmed', 'complete'};
+  if (!known.contains(json['state'])) return null;
+  bool finiteNum(Object? v) => v is num && v.isFinite;
+  if (!finiteNum(json['triggerPrice']) ||
+      !finiteNum(json['limitFloor']) ||
+      !finiteNum(json['remainingShares'])) {
+    return null;
+  }
+  final checked = json['checkedAt'];
+  if (checked != null && !finiteNum(checked)) return null;
+  try {
+    return ExtendedProtection.fromJson(json);
+  } catch (_) {
+    return null;
   }
 }
 
@@ -273,6 +335,7 @@ class OrderRecord {
     this.filledQuantity,
     this.averageFillPrice,
     this.error,
+    this.extendedProtection,
   });
 
   factory OrderRecord.fromJson(Map<String, dynamic> json) =>
@@ -298,6 +361,11 @@ class OrderRecord {
   final double? averageFillPrice;
   final String? error;
 
+  /// Best-effort local protection, when the server sent one. Absent on
+  /// older records and payloads; unknown states decode to absent.
+  @JsonKey(fromJson: _extendedProtectionFromJson)
+  final ExtendedProtection? extendedProtection;
+
   OrderRecord copyWith({
     String? id,
     int? createdAt,
@@ -312,6 +380,9 @@ class OrderRecord {
     double? filledQuantity,
     double? averageFillPrice,
     String? error,
+    // Closure like StatusResponse.stockNight: pass () => null to clear a
+    // protection the server removed, instead of reviving the stale copy.
+    ExtendedProtection? Function()? extendedProtection,
   }) {
     return OrderRecord(
       id: id ?? this.id,
@@ -327,6 +398,10 @@ class OrderRecord {
       filledQuantity: filledQuantity ?? this.filledQuantity,
       averageFillPrice: averageFillPrice ?? this.averageFillPrice,
       error: error ?? this.error,
+      extendedProtection:
+          extendedProtection != null
+              ? extendedProtection()
+              : this.extendedProtection,
     );
   }
 }

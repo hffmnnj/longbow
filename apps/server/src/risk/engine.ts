@@ -9,7 +9,7 @@ import type {
   RiskVerdict,
   Settings,
 } from "@rh/shared";
-import { earningsSessionsUntil, etDateForInstant } from "./calendar.ts";
+import { earningsSessionsUntil, etDateForInstant, type EquityExtendedSession } from "./calendar.ts";
 import { roundTripFeePct } from "../fees.ts";
 
 /**
@@ -27,6 +27,11 @@ export interface RiskInput {
   account: AccountSnapshot;
   quote: Quote;
   market: MarketClock;
+  /** Gate-verified session and trade provenance, never supplied by a model or simulation. */
+  afterHoursEquity?: { session: EquityExtendedSession; freshTrade: boolean; guardedEntry?: boolean };
+  /** Managed sale with a latched contingent trigger and broker-confirmed inventory. Hard checks still apply. */
+  managedProtection?: boolean;
+  equityOrderDays?: (order: OrderRecord) => readonly string[];
   equityMarks: { dayStart?: number; monthPeak?: number };
   /** Submitted orders of the last 7 days. */
   recentOrders: OrderRecord[];
@@ -65,9 +70,11 @@ export function countsAsSubmitted(order: OrderRecord): boolean {
 }
 
 /** Submitted stock, ETF, and options buys today in ET. Crypto has its own daily budget. */
-export function countSubmittedBuysToday(recentOrders: OrderRecord[], todayEt: string): number {
+export function countSubmittedBuysToday(recentOrders: OrderRecord[], todayEt: string, days: (order: OrderRecord) => readonly string[] = (o) => [etDateOf(o.createdAt)]): number {
   return recentOrders.filter(
-    (o) => countsAsSubmitted(o) && o.intent.side === "buy" && !isCryptoSymbol(o.intent.symbol) && etDateOf(o.createdAt) === todayEt,
+    (o) => (countsAsSubmitted(o) || o.status === "triggering" && o.extendedProtection !== undefined ||
+      (o.status === "cancelled" || o.status === "failed") && o.extendedProtection?.state === "awaiting_fill") &&
+      o.intent.side === "buy" && !isCryptoSymbol(o.intent.symbol) && days(o).includes(todayEt),
   ).length;
 }
 
@@ -86,19 +93,20 @@ export function countDayTrades(
   recentOrders: OrderRecord[],
   todayEt: string,
   tradingDaysBetween: (a: string, b: string) => number,
+  managedDays?: (order: OrderRecord) => readonly string[],
 ): number {
   const submitted = recentOrders.filter((o) => countsAsSubmitted(o) && !isCryptoSymbol(o.intent.symbol));
   const instrumentKey = (o: OrderRecord) => o.intent.longOption?.instrumentId ?? o.intent.symbol;
   const buyDays = new Set(
     submitted
       .filter((o) => o.intent.side === "buy")
-      .map((o) => `${instrumentKey(o)}@${etDateOf(o.createdAt)}`),
+      .flatMap((o) => (managedDays?.(o) ?? [etDateOf(o.createdAt)]).map((day) => `${instrumentKey(o)}@${day}`)),
   );
   let count = 0;
   // Resting stop orders are protection placed at entry, not same-day round trips.
   for (const sell of submitted.filter((o) => o.intent.side === "sell" && (o.intent.orderType !== "stop_limit" || (o.filledQuantity ?? 0) > 0))) {
-    const day = etDateOf(sell.intent.orderType === "stop_limit" ? sell.updatedAt : sell.createdAt);
-    if (buyDays.has(`${instrumentKey(sell)}@${day}`) && tradingDaysBetween(day, todayEt) <= 3) {
+    const days = sell.intent.orderType === "stop_limit" ? [etDateOf(sell.updatedAt)] : managedDays?.(sell) ?? [etDateOf(sell.createdAt)];
+    if (days.some((day) => buyDays.has(`${instrumentKey(sell)}@${day}`) && tradingDaysBetween(day, todayEt) <= 3)) {
       count++;
     }
   }
@@ -167,7 +175,8 @@ export function evaluate(input: RiskInput): RiskVerdict {
   const heldQty = position?.quantity ?? 0;
   const isExit = intent.side === "sell" && heldQty >= intent.quantity;
   const isEntry = !isExit;
-  const todayEt = etDateForInstant(now);
+  const afterHours = input.afterHoursEquity;
+  const todayEt = afterHours?.session.tradingDay ?? etDateForInstant(now);
   const submitted = recentOrders.filter(countsAsSubmitted);
   const crypto = isCryptoSymbol(intent.symbol);
   const cryptoRules = settings.crypto;
@@ -189,9 +198,13 @@ export function evaluate(input: RiskInput): RiskVerdict {
       : `mode is "${settings.mode}"; orders may flow`,
   );
 
-  // 3. market_hours: the regular session must be open, for entries and exits alike.
+  // 3. market_hours: only the gate can supply a verified equity route.
   if (crypto) {
     push("market_hours", true, "crypto trades around the clock; the stock session does not apply");
+  } else if (afterHours && !market.isOpen) {
+    push("market_hours", (isExit || intent.side === "buy" && afterHours.guardedEntry === true) &&
+      now >= afterHours.session.openedAt && now < afterHours.session.endsAt,
+      `Robinhood ${afterHours.session.kind} session for ${afterHours.session.tradingDay}`);
   } else {
     push(
       "market_hours",
@@ -207,6 +220,11 @@ export function evaluate(input: RiskInput): RiskVerdict {
     push("entry_window", true, "exit; the entry window does not apply");
   } else if (crypto) {
     push("entry_window", true, "crypto; the stock open and close quiet windows do not apply");
+  } else if (afterHours?.guardedEntry && !market.isOpen) {
+    const quiet = now < market.nextOpen
+      ? market.nextOpen - now >= risk.noTradeOpenMinutes * 60_000
+      : now - market.nextClose >= risk.noTradeCloseMinutes * 60_000;
+    push("entry_window", quiet, "24 Hour Market entry submission must sit outside the configured quiet guard around the regular open or close.");
   } else {
     const minutesSinceOpen = Math.floor((now - market.nextOpen) / 60_000);
     const minutesToClose = Math.floor((market.nextClose - now) / 60_000);
@@ -511,7 +529,7 @@ export function evaluate(input: RiskInput): RiskVerdict {
       `${count} submitted crypto buys today in ET vs max ${cryptoRules.maxEntriesPerDay}`,
     );
   } else {
-    const count = countSubmittedBuysToday(submitted, todayEt);
+    const count = countSubmittedBuysToday(recentOrders, todayEt, input.equityOrderDays);
     push(
       "entries_per_day",
       count < risk.maxEntriesPerDay,
@@ -523,6 +541,8 @@ export function evaluate(input: RiskInput): RiskVerdict {
   // the original entry's invalidation price (a stop exit).
   if (isEntry) {
     push("min_hold", true, "entry; the minimum hold does not apply");
+  } else if (input.managedProtection) {
+    push("min_hold", true, "the gate latched the pre-authorized protective trigger on verified inventory");
   } else if (lotOpenedEtDate === undefined) {
     push(
       "min_hold",
@@ -544,8 +564,8 @@ export function evaluate(input: RiskInput): RiskVerdict {
       const original = submitted
         .filter((o) => !o.intent.longOption && o.intent.side === "buy" && o.intent.symbol === intent.symbol)
         .sort((a, b) => a.createdAt - b.createdAt)[0];
-      const stopExit =
-        original !== undefined && quote.last > 0 && quote.last <= original.intent.invalidationPrice;
+      const stopExit = original !== undefined && (afterHours === undefined || afterHours.freshTrade) &&
+        quote.last > 0 && quote.last <= original.intent.invalidationPrice;
       const protectiveStop =
         original !== undefined && isProtectiveStop(intent, original.intent.invalidationPrice);
       push(
@@ -572,16 +592,20 @@ export function evaluate(input: RiskInput): RiskVerdict {
       !o.intent.longOption &&
       o.intent.side === "buy" &&
       o.intent.symbol === intent.symbol &&
-      etDateOf(o.createdAt) === todayEt,
+      (input.equityOrderDays?.(o) ?? [etDateOf(o.createdAt)]).some((day) => day === todayEt || day === etDateForInstant(now)),
   );
   if (crypto) {
     push("day_trades", true, "crypto is not subject to the pattern day trade rule");
   } else if (intent.side !== "sell" || !boughtToday) {
     push("day_trades", true, "not a same-day round trip; the day-trade count does not apply");
+  } else if (afterHours && !input.managedProtection) {
+    // An extended-hours day order may fill on either side of midnight; do not
+    // treat order creation or a GFD label as proof of the eventual trade date.
+    push("day_trades", false, "A buy was submitted for this symbol on a possible execution date; wait for the regular session.");
   } else if (intent.orderType === "stop_limit") {
     push("day_trades", true, "resting protective stop; it is not a same-day round trip when placed");
   } else {
-    const count = countDayTrades(submitted, todayEt, tradingDaysBetween);
+    const count = countDayTrades(submitted, todayEt, tradingDaysBetween, input.equityOrderDays);
     push(
       "day_trades",
       count < risk.maxDayTrades5d,

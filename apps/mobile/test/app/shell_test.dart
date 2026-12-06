@@ -74,9 +74,60 @@ void main() {
     expect(find.text(r'$1,200.00'), findsOneWidget);
     expect(find.text(r'+$42.50'), findsOneWidget);
     expect(find.text('Agent working'), findsOneWidget);
-    expect(find.textContaining('Market closed'), findsOneWidget);
+    expect(find.textContaining('Regular market closed'), findsOneWidget);
     expect(find.text('Robinhood not connected'), findsOneWidget, reason: 'a broker problem earns a pill');
     expect(find.text('Mode Auto'), findsOneWidget);
+  });
+
+  testWidgets('shell_header_showsOvernightWindowWhileItIsLive', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final status = testStatus(
+      stockNight: StockNight(
+        tradingDay: '2026-12-07',
+        openedAt: now - 60 * 1000,
+        endsAt: now + 3600 * 1000,
+      ),
+    );
+    await pumpApp(tester, const AppShell(), api: _apiWith(status: status));
+
+    expect(find.textContaining('Overnight window'), findsOneWidget);
+    expect(find.textContaining('regular session opens in'), findsOneWidget);
+    expect(find.textContaining('Regular market closed'), findsNothing);
+  });
+
+  testWidgets('shell_header_expiredOvernightWindowFallsBackToRegularMarketClosed', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final status = testStatus(
+      stockNight: StockNight(
+        tradingDay: '2026-12-07',
+        openedAt: now - 3600 * 1000,
+        endsAt: now - 60 * 1000,
+      ),
+    );
+    await pumpApp(tester, const AppShell(), api: _apiWith(status: status));
+
+    expect(find.textContaining('Overnight window'), findsNothing);
+    expect(find.textContaining('Regular market closed'), findsOneWidget);
+  });
+
+  testWidgets('shell_statusSheet_showsOvernightLimits', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final status = testStatus(
+      stockNight: StockNight(
+        tradingDay: '2026-12-07',
+        openedAt: now - 60 * 1000,
+        endsAt: now + 3600 * 1000,
+      ),
+    );
+    await pumpApp(tester, const AppShell(), api: _apiWith(status: status));
+
+    await tester.tap(find.bySemanticsLabel('Status details'));
+    await settle(tester);
+
+    expect(find.text('Overnight window'), findsOneWidget);
+    expect(find.textContaining('Eligibility and routing are not guaranteed'), findsOneWidget);
+    expect(find.textContaining('local overnight protection, where available, is best effort'), findsOneWidget);
+    expect(find.textContaining('regular-hours only'), findsOneWidget);
   });
 
   testWidgets('shell_statusPills_openTheDetailSheetWithAgentRunNow', (tester) async {

@@ -7,6 +7,8 @@ import 'package:longbow/domain/orders.dart';
 import 'package:longbow/features/shared/shared.dart';
 import 'package:longbow/models/models.dart';
 
+import 'order_card.dart';
+
 /// One journal decision: action, symbol, headline, rationale, confidence,
 /// evidence, and a link to the order it produced (port of DecisionCard.svelte).
 ///
@@ -132,6 +134,10 @@ class _DecisionCardState extends ConsumerState<DecisionCard> {
                     ],
                   ),
                 ),
+            if (order != null && orderUncertaintyNote(order) != null) ...[
+              const SizedBox(height: 6),
+              OrderUncertaintyBox(order: order),
+            ],
             const SizedBox(height: 4),
             Row(
               children: [

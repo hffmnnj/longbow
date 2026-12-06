@@ -26,14 +26,54 @@ String sessionLabel(MarketSession session) => switch (session) {
       MarketSession.regular => 'Market open',
       MarketSession.pre => 'Pre-market',
       MarketSession.post => 'After hours',
-      MarketSession.closed => 'Market closed',
+      // Not "market closed": other sessions may exist outside regular hours.
+      MarketSession.closed => 'Regular market closed',
     };
 
-/// "Closes in" while open (or "Early close in"), otherwise "Opens in", with
+/// "Closes in" while open (or "Early close in"), otherwise the regular
+/// session open, with
 /// the epoch-ms instant it counts down to.
 ({String verb, int at}) sessionNext(MarketClock market) => market.isOpen
     ? (verb: market.earlyClose ? 'Early close in' : 'Closes in', at: market.nextClose)
-    : (verb: 'Opens in', at: market.nextOpen);
+    : (verb: 'Regular session opens in', at: market.nextOpen);
+
+/// What the overnight label must never imply: a scheduled window is not routing proof.
+const String overnightWindowNote =
+    'Eligibility and routing are not guaranteed. Existing stock stops and fractional orders remain regular-hours only; local overnight protection, where available, is best effort.';
+
+/// The overnight window currently in effect, judged by the client clock.
+/// A snapshot may carry the next window before it opens, and stale copies
+/// expire locally at [StockNight.endsAt].
+StockNight? activeStockNight(StockNight? stockNight, int nowMs) {
+  if (stockNight == null) return null;
+  if (stockNight.endsAt <= stockNight.openedAt) return null;
+  return nowMs >= stockNight.openedAt && nowMs < stockNight.endsAt ? stockNight : null;
+}
+
+/// Label and countdown for the market clock. Regular-session semantics win:
+/// [MarketClock.isOpen] still means the regular session, and the overnight
+/// window only renames the closed state while its interval is live.
+({String label, String verb, int at, bool overnight}) sessionPresentation(
+  MarketClock market,
+  StockNight? stockNight,
+  int nowMs,
+) {
+  if (market.isOpen) {
+    return (
+      label: 'Market open',
+      verb: market.earlyClose ? 'Early close in' : 'Closes in',
+      at: market.nextClose,
+      overnight: false,
+    );
+  }
+  final overnight = activeStockNight(stockNight, nowMs) != null;
+  return (
+    label: overnight ? 'Overnight window' : sessionLabel(market.session),
+    verb: 'Regular session opens in',
+    at: market.nextOpen,
+    overnight: overnight,
+  );
+}
 
 String agentLabel(AgentState state) => switch (state) {
       AgentState.idle => 'Agent idle',

@@ -20,6 +20,145 @@ StatusTone orderStatusTone(OrderStatus status) => switch (status) {
       OrderStatus.cancelled => StatusTone.neutral,
     };
 
+/// Tone for a specific order: an unconfirmed after-hours submission warns,
+/// every other status keeps its status-only tone.
+StatusTone orderStatusToneFor(OrderRecord order) =>
+    orderUncertaintyNote(order) != null
+        ? StatusTone.warn
+        : orderStatusTone(order.status);
+
+/// Visible, actionable uncertainty for an unconfirmed after-hours order:
+/// what may have happened, the recorded error, and the no-retry instruction.
+/// Renders nothing for regular stops, options, or confirmed orders. This
+/// box never carries a retry action.
+class OrderUncertaintyBox extends ConsumerWidget {
+  const OrderUncertaintyBox({super.key, required this.order});
+
+  final OrderRecord order;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final note = orderUncertaintyNote(order);
+    if (note == null) return const SizedBox.shrink();
+    final c = context.lb;
+    final busy = ref.watch(harnessProvider.select((s) => s.busy['reconcile:${order.id}'] ?? false));
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.warnBg,
+        border: Border.all(color: c.warn.withValues(alpha: 0.4)),
+        borderRadius: BorderRadius.circular(LbRadius.md),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Submission unconfirmed',
+              style: Theme.of(context).textTheme.bodySmall!.copyWith(
+                color: c.warn,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              note,
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall!.copyWith(fontSize: 12.5, height: 1.45),
+            ),
+            if (order.error != null && order.error!.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                order.error!,
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall!.copyWith(color: c.loss, fontSize: 12.5),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton(
+                style: OutlinedButton.styleFrom(minimumSize: const Size(0, kMinTarget)),
+                onPressed: busy
+                    ? null
+                    : () => showLbSheet<void>(
+                        context,
+                        (_) => ReconcileEquityForm(order: order),
+                        title: 'Reconcile unconfirmed order',
+                      ),
+                child: const Text('Reconcile with Robinhood order ID'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Best-effort local extended-hours protection for one order: state,
+/// trigger, limit floor, confirmed remaining shares, and the age of the
+/// last local check. Renders nothing when the payload is absent or
+/// malformed. Monitoring text never claims a guaranteed or broker-native
+/// stop.
+class ExtendedProtectionBox extends ConsumerWidget {
+  const ExtendedProtectionBox({super.key, required this.order});
+
+  final OrderRecord order;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final protection = extendedProtectionOf(order);
+    if (protection == null) return const SizedBox.shrink();
+    // Reactive clock: a screen left open crosses the stale boundary on its
+    // own instead of forever repeating the age at first paint.
+    final nowMs = ref.watch(clockProvider).millisecondsSinceEpoch;
+    final c = context.lb;
+    final i = order.intent;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(c.primary.withValues(alpha: 0.08), c.card),
+        border: Border.all(color: c.primary.withValues(alpha: 0.3)),
+        borderRadius: BorderRadius.circular(LbRadius.md),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SectionLabel(extendedProtectionDisplayLabel(protection, nowMs: nowMs, pendingApproval: order.status == OrderStatus.pendingApproval, parentError: order.error)),
+            const SizedBox(height: 4),
+            Text(
+              extendedProtectionDisplayGuidance(protection, nowMs: nowMs, pendingApproval: order.status == OrderStatus.pendingApproval, parentError: order.error),
+              style: LbText.muted(context, size: 12.5),
+            ),
+            const SizedBox(height: 8),
+            KeyValueList(
+              rows: [
+                KeyValueRow('Trigger', value: usd(protection.triggerPrice)),
+                KeyValueRow('Limit floor', value: usd(protection.limitFloor)),
+                KeyValueRow(
+                  'Confirmed remaining',
+                  value:
+                      '${qtyFor(i.symbol, protection.remainingShares)} ${qtyUnit(i.symbol)}',
+                ),
+                KeyValueRow(
+                  'Last check',
+                  value: extendedProtectionCheckedLabel(protection, nowMs: nowMs),
+                  mono: false,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// One order with its plan, risk checks, outcome and, while it waits for a
 /// human, Approve and Reject (port of OrderCard.svelte).
 class OrderCard extends ConsumerStatefulWidget {
@@ -87,7 +226,10 @@ class _OrderCardState extends ConsumerState<OrderCard> {
     final ticket = i.longOption;
     final validOption = isValidOptionIntent(i);
     final problem = isOption ? optionProblem(i) : null;
-    final approveBlocked = problem != null;
+    final uncertainty = orderUncertaintyNote(order);
+    final missingProtectionTerms =
+        isPendingAfterHoursBuy(order) && extendedProtectionOf(order) == null;
+    final approveBlocked = problem != null || missingProtectionTerms;
     final busy = ref.watch(harnessProvider.select((s) => s.busy['order:${order.id}'] ?? false));
     final killSwitch = ref.watch(harnessProvider.select((s) => s.feed.status?.settings.killSwitch ?? false));
     final compact = widget.compact;
@@ -147,7 +289,7 @@ class _OrderCardState extends ConsumerState<OrderCard> {
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                StatusChip(orderStatusLabel(order), tone: orderStatusTone(order.status)),
+                StatusChip(orderStatusLabel(order), tone: orderStatusToneFor(order)),
                 Text(etStamp(order.createdAt), style: LbText.number(context, size: 11.5, weight: FontWeight.w400, color: c.mutedForeground)),
                 if (compact)
                   TextButton(
@@ -156,6 +298,19 @@ class _OrderCardState extends ConsumerState<OrderCard> {
                   ),
               ],
             ),
+            if (uncertainty != null) ...[
+              const SizedBox(height: 10),
+              OrderUncertaintyBox(order: order),
+            ],
+            if ((!compact || isPendingAfterHoursBuy(order)) &&
+                extendedProtectionOf(order) != null) ...[
+              const SizedBox(height: 10),
+              ExtendedProtectionBox(order: order),
+            ],
+            if (missingProtectionTerms) ...[
+              const SizedBox(height: 10),
+              const _MissingProtectionBox(),
+            ],
             if (isOption && ticket != null && validOption) ...[
               const SizedBox(height: 10),
               _OptionTicketBox(order: order),
@@ -242,7 +397,7 @@ class _OrderCardState extends ConsumerState<OrderCard> {
               const SizedBox(height: 4),
               Text(order.review!, style: LbText.muted(context, size: 13).copyWith(height: 1.45)),
             ],
-            if (order.error != null && order.error!.isNotEmpty) ...[
+            if (uncertainty == null && order.error != null && order.error!.isNotEmpty) ...[
               const SizedBox(height: 6),
               Text(order.error!, style: Theme.of(context).textTheme.bodySmall!.copyWith(color: c.loss, fontSize: 13)),
             ],
@@ -404,6 +559,39 @@ class _OptionTicketBox extends StatelessWidget {
   }
 }
 
+/// A pending after-hours buy whose ticket carries no proposed local
+/// protection terms: approval stays blocked until trigger and sell floor
+/// are bound to the ticket. Unknown stop terms are never approved silently.
+class _MissingProtectionBox extends StatelessWidget {
+  const _MissingProtectionBox();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.lb;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(c.loss.withValues(alpha: 0.08), c.card),
+        border: Border.all(color: c.loss.withValues(alpha: 0.3)),
+        borderRadius: BorderRadius.circular(LbRadius.md),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Approval blocked: no proposed local protection terms.', style: Theme.of(context).textTheme.bodyMedium!.copyWith(fontSize: 12.5, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 2),
+            Text(
+              'This after-hours buy has no trigger and sell floor on its ticket. Longbow will not approve unknown stop terms; the proposed terms must be bound to the ticket first.',
+              style: LbText.muted(context, size: 12.5),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// Malformed or mismatched option details: never a share ticket, never an
 /// actionable approval.
 class _OptionProblemBox extends StatelessWidget {
@@ -496,6 +684,169 @@ class _RejectReasonFormState extends State<RejectReasonForm> {
                 ),
                 onPressed: () => Navigator.of(context).pop(_reason.text.trim()),
                 child: const Text('Confirm reject'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// Sheet asking the owner for the exact Robinhood order ID for an
+/// unconfirmed after-hours order. The ID starts empty and is never
+/// inferred or prefilled; the local ticket is shown beside the input
+/// for comparison. Confirming only updates local state through
+/// reconciliation - no new broker order is sent. Requests fire once
+/// per explicit confirm and are never auto-retried.
+class ReconcileEquityForm extends ConsumerStatefulWidget {
+  const ReconcileEquityForm({super.key, required this.order});
+
+  final OrderRecord order;
+
+  @override
+  ConsumerState<ReconcileEquityForm> createState() => _ReconcileEquityFormState();
+}
+
+class _ReconcileEquityFormState extends ConsumerState<ReconcileEquityForm> {
+  final _brokerId = TextEditingController();
+  bool _confirmed = false;
+  bool _submitting = false;
+  String? _error;
+  bool _resetting = false;
+
+  @override
+  void dispose() {
+    _brokerId.dispose();
+    super.dispose();
+  }
+
+  /// A fresh sheet already starts empty, unchecked, and error-free. This
+  /// covers the remaining reuse path: the same form state handed a
+  /// different order must never carry the previous order's entered broker
+  /// ID, confirmation, or error into the new order's attempt.
+  @override
+  void didUpdateWidget(covariant ReconcileEquityForm oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.order.id != widget.order.id) {
+      _resetting = true;
+      _brokerId.clear();
+      _resetting = false;
+      _confirmed = false;
+      _error = null;
+    }
+  }
+
+  bool get _valid => isBrokerOrderId(_brokerId.text);
+  bool get _canSubmit => _valid && _confirmed && !_submitting;
+
+  String _errorText(ApiError e) {
+    switch (e.status) {
+      case 409:
+        return 'Robinhood did not confirm that order ID belongs to this order. It remains unconfirmed and quarantined; do not retry the submission.';
+      case 503:
+        return 'Reconciliation is unavailable right now. The order remains unconfirmed and quarantined.';
+      case 400:
+        return 'That order ID was not accepted. Enter the exact order ID from Robinhood.';
+      default:
+        return e.message;
+    }
+  }
+
+  Future<void> _submit() async {
+    if (!_canSubmit) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final result = await ref.read(harnessProvider.notifier).reconcileEquity(widget.order.id, _brokerId.text.trim());
+      if (!mounted) return;
+      if (result == null) {
+        setState(() => _error = 'Reconciliation did not return an updated order. It remains unconfirmed and quarantined.');
+      } else {
+        Navigator.of(context).pop();
+      }
+    } on ApiError catch (e) {
+      if (!mounted) return;
+      setState(() => _error = _errorText(e));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = 'Reconciliation failed. The order remains unconfirmed.');
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final order = widget.order;
+    final i = order.intent;
+    final c = context.lb;
+    final quoteLabel = fractionalQuoteLabel(i);
+    final showInvalid = _brokerId.text.trim().isNotEmpty && !_valid;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('This only updates local state for the order below. No new broker order is sent. If you do not have the exact Robinhood order ID, cancel and leave this order quarantined.', style: LbText.muted(context)),
+        const SizedBox(height: LbSpace.gap),
+        KeyValueList(rows: [
+          KeyValueRow('Symbol', value: i.symbol, mono: false),
+          KeyValueRow('Side', value: i.side == OrderSide.buy ? 'Buy' : 'Sell', mono: false),
+          KeyValueRow('Quantity', value: '${qtyFor(i.symbol, i.quantity)} ${qtyUnit(i.symbol)}'),
+          KeyValueRow(quoteLabel ?? 'Limit', value: usd(i.limitPrice)),
+          KeyValueRow('Created', value: etStamp(order.createdAt), mono: false),
+        ]),
+        const SizedBox(height: LbSpace.gap),
+        LbTextField(
+          controller: _brokerId,
+          label: 'Robinhood order ID',
+          hint: 'Paste the exact order ID from Robinhood',
+          autofocus: true,
+          enabled: !_submitting,
+          textInputAction: TextInputAction.done,
+          onChanged: (_) {
+            if (_resetting) return;
+            setState(() {});
+          },
+          onSubmitted: (_) => _submit(),
+        ),
+        if (showInvalid) ...[
+          const SizedBox(height: 6),
+          Text('Enter the exact order ID (UUID format) from Robinhood.', style: Theme.of(context).textTheme.bodySmall!.copyWith(color: c.loss)),
+        ],
+        const SizedBox(height: LbSpace.gap),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Checkbox(
+              value: _confirmed,
+              onChanged: _submitting ? null : (v) => setState(() => _confirmed = v ?? false),
+            ),
+            const SizedBox(width: 6),
+            Expanded(child: Text('I confirm this Robinhood order ID is for this exact order.')),
+          ],
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 8),
+          Text(_error!, style: Theme.of(context).textTheme.bodySmall!.copyWith(color: c.loss)),
+        ],
+        const SizedBox(height: LbSpace.gap),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                style: OutlinedButton.styleFrom(minimumSize: const Size(0, kMinTarget)),
+                onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(0, kMinTarget)),
+                onPressed: _canSubmit ? _submit : null,
+                child: Text(_submitting ? 'Reconciling\u2026' : 'Reconcile order'),
               ),
             ),
           ],

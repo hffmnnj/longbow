@@ -20,30 +20,30 @@ interface OvernightStock {
   quote: OvernightQuote;
 }
 
-function object(value: unknown): Record<string, unknown> | undefined {
+export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function uniqueRow(rows: readonly (Record<string, unknown> | undefined)[], symbol: string) {
+export function uniqueRow(rows: readonly (Record<string, unknown> | undefined)[], symbol: string) {
   const matches = rows.filter((row) => row?.symbol === symbol);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function eligibilityOf(row: Record<string, unknown> | undefined): Eligibility {
+export function eligibilityOf(row: Record<string, unknown> | undefined): Eligibility {
   if (!row) return "unknown";
   if (row.tradeable === false || row.all_day_tradability === "untradable") return "ineligible";
   return row.state === "active" && row.tradeable === true && row.all_day_tradability === "tradable" ? "eligible" : "unknown";
 }
 
-function price(value: unknown): number {
+export function price(value: unknown): number {
   return typeof value === "number" || (typeof value === "string" && /^\d+(\.\d+)?$/.test(value)) ? Number(value) : NaN;
 }
 
-function timestamp(value: unknown): number {
+export function timestamp(value: unknown): number {
   return typeof value === "string" && /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
 }
 
-function quoteOf(row: Record<string, unknown> | undefined, window: StockNightSession, now: number): OvernightQuote {
+export function quoteOf(row: Record<string, unknown> | undefined, window: { openedAt: number }, now: number): OvernightQuote {
   if (!row) return { state: "unavailable" };
   const bid = price(row.bid_price), ask = price(row.ask_price);
   const bidAt = timestamp(row.venue_bid_time), askAt = timestamp(row.venue_ask_time);

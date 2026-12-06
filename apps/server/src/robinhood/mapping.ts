@@ -50,18 +50,24 @@ export function orderRef(intent: OrderIntent, key = ""): string {
   const hash = createHash("sha256").update(key + JSON.stringify(Object.entries(intent).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
-export interface ExecutionOptions { market?: boolean; refId?: string; quantity?: string }
+export interface ExecutionOptions { market?: boolean; refId?: string; quantity?: string; allDay?: boolean; exactWholeDay?: boolean }
 export function orderMapping(tools: Tool[], kind: "review" | "place", intent: OrderIntent, accountId?: string, options: ExecutionOptions = {}) {
   const tool = findTool(tools, [kind === "review" ? "review_equity_order" : "place_equity_order"]);
   if (kind === "place" && !Object.hasOwn(record(tool.inputSchema.properties), "ref_id")) throw new BrokerMappingError(`${tool.name}: no supported idempotency field`);
   if (!Number.isInteger(intent.quantity) && !options.market) throw new BrokerMappingError("Robinhood only fills fractional shares as market orders");
   if (!Number.isFinite(intent.quantity) || intent.quantity <= 0 || Math.abs(intent.quantity * 1e6 - Math.round(intent.quantity * 1e6)) > 1e-6) throw new BrokerMappingError("Robinhood quantity must have at most 6 decimals");
   const price = (value: number) => value.toFixed(value >= 1 ? 2 : 4);
+  if ((options.allDay || options.exactWholeDay) && (options.market || !Number.isSafeInteger(intent.quantity) ||
+      intent.orderType !== "limit" || intent.stopPrice !== undefined || intent.timeInForce !== "day" ||
+      !Number.isFinite(intent.limitPrice) || intent.limitPrice <= 0 || Number(price(intent.limitPrice)) !== intent.limitPrice ||
+      !["account_number", "market_hours"].every((key) => Object.hasOwn(record(tool.inputSchema.properties), key)))) {
+    throw new BrokerMappingError("Managed equity routes require exact day-limit sales or purchases of whole shares.");
+  }
   const args = {
     account_number: requireAccount(accountId), symbol: intent.symbol, side: intent.side,
     type: options.market ? "market" : intent.orderType, quantity: String(intent.quantity),
     ...(!options.market ? { limit_price: price(intent.limitPrice), ...(intent.stopPrice === undefined ? {} : { stop_price: price(intent.stopPrice) }) } : {}),
-    time_in_force: options.market || intent.timeInForce === "day" ? "gfd" : "gtc", market_hours: "regular_hours",
+    time_in_force: options.market || intent.timeInForce === "day" ? "gfd" : "gtc", market_hours: options.allDay ? "all_day_hours" : "regular_hours",
     ...(kind === "place" ? { ref_id: options.refId ?? orderRef(intent) } : {}),
   };
   return { tool, args: validateArguments(tool, args) };

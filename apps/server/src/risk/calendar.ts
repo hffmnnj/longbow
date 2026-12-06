@@ -196,6 +196,7 @@ const REGULAR_OPEN_MIN = 9 * 60 + 30;
 const REGULAR_CLOSE_MIN = 16 * 60;
 const EARLY_CLOSE_MIN = 13 * 60;
 const POST_CLOSE_END_MIN = 20 * 60;
+const EQUITY_24H_EARLY_END_MIN = 17 * 60;
 const MS_PER_DAY = 86_400_000;
 
 const wallFormat = new Intl.DateTimeFormat("en-US", {
@@ -288,6 +289,47 @@ function etToEpoch(etDate: string, minutes: number): number {
 /** End of an ET trading day for pending-order expiry: the 20:00 close of post-market. */
 export function etDayEndEpoch(etDate: string): number {
   return etToEpoch(etDate, POST_CLOSE_END_MIN);
+}
+
+export interface EquityExtendedSession {
+  kind: "overnight" | "pre" | "post";
+  tradingDay: string;
+  openedAt: number;
+  endsAt: number;
+}
+
+export type EquityExecutionWindow = EquityExtendedSession | (Omit<EquityExtendedSession, "kind"> & { kind: "regular" });
+
+/** Protection may monitor and use whole-share regular limits after handoff. */
+export function equityProtectionWindow(market: MarketClock): EquityExecutionWindow | undefined {
+  if (!market.isOpen) return equityExtendedSession(market);
+  if (market.tradingDay < NYSE_HOLIDAY_COVERAGE.first || market.tradingDay > NYSE_HOLIDAY_COVERAGE.last) return;
+  return { kind: "regular", tradingDay: market.tradingDay, openedAt: market.nextOpen, endsAt: market.nextClose };
+}
+
+/** A scheduled Robinhood window, not proof of venue availability or symbol eligibility. */
+export function equityExtendedSession(market: MarketClock): EquityExtendedSession | undefined {
+  const { now, tradingDay, earlyClose } = market;
+  if (market.isOpen || tradingDay < NYSE_HOLIDAY_COVERAGE.first ||
+      tradingDay > NYSE_HOLIDAY_COVERAGE.last || !isTradingDay(tradingDay)) return;
+  const pre = etToEpoch(tradingDay, PRE_OPEN_MIN);
+  const eve = addEtDays(tradingDay, -1);
+  const evening = etDayEndEpoch(eve);
+  // Do not infer an overnight restart after a full holiday or half-day
+  // cutoff. Normal Sunday starts and full weekdays before a trading day
+  // are the published 20:00 windows.
+  if (now >= evening && now < pre && market.session === "closed" &&
+      eve >= NYSE_HOLIDAY_COVERAGE.first && !EARLY_CLOSES.has(eve) &&
+      (weekdayOfEtDate(eve) === 0 || isTradingDay(eve))) {
+    return { kind: "overnight", tradingDay, openedAt: evening, endsAt: pre };
+  }
+  if (now >= pre && now < market.nextOpen && market.session === "pre") {
+    return { kind: "pre", tradingDay, openedAt: pre, endsAt: market.nextOpen };
+  }
+  const post = etToEpoch(tradingDay, earlyClose ? EQUITY_24H_EARLY_END_MIN : POST_CLOSE_END_MIN);
+  if (now >= market.nextClose && now < post && market.session === "post") {
+    return { kind: "post", tradingDay, openedAt: market.nextClose, endsAt: post };
+  }
 }
 
 function parseEtDate(date: string): { y: number; m: number; d: number } {

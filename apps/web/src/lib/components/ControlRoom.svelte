@@ -11,6 +11,7 @@
   import { clock } from "$lib/clock.svelte";
   import { controlState, parseModelSpec, type Capability } from "$lib/control";
   import { ago, countdown, etTime } from "$lib/format";
+  import { OVERNIGHT_WINDOW_NOTE, sessionDisplay } from "$lib/marketSession";
   import { ROLE_META } from "$lib/roles";
   import { harness } from "$lib/store.svelte";
   import { openAgent } from "$lib/ui.svelte";
@@ -21,6 +22,7 @@
   const agent = $derived(status?.agent);
   const broker = $derived(status?.broker);
   const market = $derived(status?.market);
+  const session = $derived(market ? sessionDisplay(market, status?.stockNight, clock.now) : undefined);
 
   const runs = $derived(harness.subagents.filter((r) => !r.background && r.status === "running"));
   const helpers = $derived(harness.subagents.filter((r) => r.background));
@@ -29,7 +31,6 @@
 
   const HALT_LABEL = { kill_switch: "Kill switch engaged", mode_off: "Mode is Off", daily_loss: "Daily loss limit reached", drawdown: "Monthly drawdown halt", broker_disconnected: "Robinhood disconnected" } as const;
   const BROKER_LABEL = { connected: "Connected", disconnected: "Not connected", needs_auth: "Sign-in needed", connecting: "Connecting", error: "Error" } as const;
-  const SESSION_LABEL = { regular: "Market open", pre: "Pre-market", post: "After hours", closed: "Market closed" } as const;
   const AGENT_LABEL = { idle: "Idle", running: "Working", error: "Error", needs_login: "Needs login" } as const;
   const cap = (c: Capability) => ({ yes: { icon: Tick02Icon, cls: "text-gain", word: "On" }, gated: { icon: Clock01Icon, cls: "text-warn", word: "Needs you" }, no: { icon: Cancel01Icon, cls: "text-muted-foreground", word: "Off" } })[c.state];
 
@@ -134,7 +135,7 @@
           </div>
           <div class={row}>
             <dt class="text-muted-foreground">Market</dt>
-            <dd>{market ? SESSION_LABEL[market.session] : "\u2014"}</dd>
+            <dd>{session ? session.label : "\u2014"}</dd>
           </div>
           <div class={row}>
             <dt class="text-muted-foreground">Agent</dt>
@@ -157,6 +158,9 @@
             </dd>
           </div>
         </dl>
+        {#if session?.overnight}
+          <p class="text-muted-foreground border-t px-3.5 py-2.5 text-[12px] leading-snug">{OVERNIGHT_WINDOW_NOTE}</p>
+        {/if}
       </Panel>
     </div>
 

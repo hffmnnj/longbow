@@ -212,6 +212,7 @@ Controls (buttons, inputs, segmented tabs) at 6px, cards at 8px, chat bubbles an
 - **Empty:** `No messages yet. Run a cycle or say something.` plus the composer; never a blank screen.
 - **Error:** Feed-level error with Retry when primary history fails; toasts for failed actions with the server message attached.
 - **Offline:** Stale banner with data age; cached equity stays on screen; refresh and stream reconnect on their own.
+- **Equity sessions:** Name the regular session separately from the scheduled overnight window; a window is not proof of symbol eligibility or broker routing. State the fractional-order and stop limitations without presenting the whole market as closed.
 - **First run:** Empty state plus composer; nothing auto-sends.
 - **Panels and overlays:** Bottom sheets on phone, centered dialogs on desktop; the composer stays pinned; the Latest pill is the only floating feed control.
 - **Hover, focus, selection:** Visible keyboard focus everywhere; hover never the only affordance; transcript text selectable with Copy on raw script and output.

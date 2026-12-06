@@ -115,4 +115,56 @@ void main() {
     });
     expect(wrongTypes.intent.longOption, isNotNull);
   });
+
+  test('orders_extendedProtectionParsesValidAndFallsBackSafely', () {
+    final list =
+        jsonDecode(File('test/fixtures/orders.json').readAsStringSync())
+            as List;
+    final base = list.single as Map<String, dynamic>;
+
+    // Old records without the payload parse with no protection section.
+    expect(OrderRecord.fromJson(base).extendedProtection, isNull);
+
+    final valid = OrderRecord.fromJson({
+      ...base,
+      'extendedProtection': {
+        'state': 'monitoring',
+        'triggerPrice': 400.5,
+        'limitFloor': 398.25,
+        'remainingShares': 3,
+        'checkedAt': 1765000000000,
+      },
+    });
+    expect(valid.extendedProtection, isNotNull);
+    expect(valid.extendedProtection!.state, ExtendedProtectionState.monitoring);
+    expect(valid.extendedProtection!.triggerPrice, closeTo(400.5, 1e-9));
+    expect(valid.extendedProtection!.limitFloor, closeTo(398.25, 1e-9));
+    expect(valid.extendedProtection!.remainingShares, closeTo(3, 1e-9));
+    expect(valid.extendedProtection!.checkedAt, 1765000000000);
+
+    // Unknown states and malformed numbers decode to absent, never a
+    // confident monitoring claim, and never throw the order away.
+    final unknown = OrderRecord.fromJson({
+      ...base,
+      'extendedProtection': {
+        'state': 'broker_native_stop',
+        'triggerPrice': 400,
+        'limitFloor': 398,
+        'remainingShares': 3,
+      },
+    });
+    expect(unknown.id, base['id']);
+    expect(unknown.extendedProtection, isNull);
+
+    final malformed = OrderRecord.fromJson({
+      ...base,
+      'extendedProtection': {
+        'state': 'monitoring',
+        'triggerPrice': '400',
+        'limitFloor': 398,
+        'remainingShares': 3,
+      },
+    });
+    expect(malformed.extendedProtection, isNull);
+  });
 }

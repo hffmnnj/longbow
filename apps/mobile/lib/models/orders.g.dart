@@ -36,6 +36,27 @@ const _$OptionTicketSideEnumMap = {
   OptionTicketSide.sellToClose: 'sell-to-close',
 };
 
+ExtendedProtection _$ExtendedProtectionFromJson(Map<String, dynamic> json) =>
+    ExtendedProtection(
+      state: $enumDecode(
+        _$ExtendedProtectionStateEnumMap,
+        json['state'],
+        unknownValue: ExtendedProtectionState.unconfirmed,
+      ),
+      triggerPrice: (json['triggerPrice'] as num).toDouble(),
+      limitFloor: (json['limitFloor'] as num).toDouble(),
+      remainingShares: (json['remainingShares'] as num).toDouble(),
+      checkedAt: (json['checkedAt'] as num?)?.toInt(),
+    );
+
+const _$ExtendedProtectionStateEnumMap = {
+  ExtendedProtectionState.awaitingFill: 'awaiting_fill',
+  ExtendedProtectionState.monitoring: 'monitoring',
+  ExtendedProtectionState.triggered: 'triggered',
+  ExtendedProtectionState.unconfirmed: 'unconfirmed',
+  ExtendedProtectionState.complete: 'complete',
+};
+
 OrderIntent _$OrderIntentFromJson(Map<String, dynamic> json) => OrderIntent(
   symbol: json['symbol'] as String,
   side: $enumDecode(
@@ -116,6 +137,7 @@ OrderRecord _$OrderRecordFromJson(Map<String, dynamic> json) => OrderRecord(
   filledQuantity: (json['filledQuantity'] as num?)?.toDouble(),
   averageFillPrice: (json['averageFillPrice'] as num?)?.toDouble(),
   error: json['error'] as String?,
+  extendedProtection: _extendedProtectionFromJson(json['extendedProtection']),
 );
 
 const _$OrderStatusEnumMap = {

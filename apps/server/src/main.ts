@@ -79,6 +79,7 @@ async function main(): Promise<void> {
   const sectors = createSectorDirectory({ cache: new MarketCache(config.DATA_DIR, log.child("sectors"), clock), log: log.child("sectors") });
   const systemOne = createConfiguredSystemOne(config, log.child("systemone"), clock);
   const optionOrders = config.LIVE_TRADING ? broker.optionOrderAdapter(store) : undefined;
+  const equityAdapter = broker.afterHoursEquityAdapter();
   const optionMode = optionOrders ? optionOrders.xspOpenOnly ? "xsp" : "close-only" : "unavailable";
   const gate = createOrderGate({
     store,
@@ -91,6 +92,7 @@ async function main(): Promise<void> {
     market,
     sectors,
     ...(optionOrders ? { options: optionOrders } : {}),
+    ...(config.LIVE_TRADING ? { afterHoursEquities: equityAdapter } : { managedEquityReadOnly: equityAdapter }),
     entryReview: createEntryReview({ client: systemOne, clock, log: log.child("systemone") }),
   });
 
@@ -312,6 +314,7 @@ async function main(): Promise<void> {
   const fanoutPush = nativePush.wrap(push);
   const stopNotifier = startNotifier({ bus, push: fanoutPush, log: log.child("push") });
   const stopReleaseNotifier = startReleaseNotifier({ dataDir: config.DATA_DIR, push: fanoutPush, log: log.child("push") });
+  await gate.recover();
 
   const refresher = setInterval(() => {
     // Crypto fills and external account changes also happen outside stock-market hours.

@@ -9,6 +9,7 @@ import { robinhoodCallAllowed, robinhoodExtension } from "./tools.ts";
 import { BrokerMappingError, PlacementQuoteUnavailableError, cryptoOrderMapping, findTool, orderMapping, orderRef, parseCryptoOrder, parseOpenStopOrders, parseOrder, parsePnlTrades, record, fetchSnapshot, fetchQuotes, fractionalExecution, responseObject, tradingAccount, validateArguments, validateReview, type ExecutionOptions, type OpenStopOrder, type PnlTrade } from "./mapping.ts";
 import { createNyseCalendar } from "../risk/calendar.ts";
 import { createRobinhoodOptionAdapter, optionAdapterTools } from "./option-adapter.ts";
+import { createAfterHoursEquityAdapter, createEquityPlacementDispatch, type AfterHoursEquityAdapter } from "./after-hours-equity.ts";
 
 export type { OpenStopOrder, PnlTrade };
 
@@ -35,6 +36,8 @@ export interface RobinhoodBroker extends Broker {
   openStopOrders(): Promise<OpenStopOrder[]>;
   /** Private option adapter for the shared order gate; never installed on the agent registry. */
   optionOrderAdapter(store: Pick<Store, "equityMarks" | "getSettings">): ReturnType<typeof createRobinhoodOptionAdapter>;
+  /** Private 24 Hour Market adapter for the order gate. */
+  afterHoursEquityAdapter(): AfterHoursEquityAdapter;
 }
 
 export function liveTradingLockedMessage(tool: string): string {
@@ -67,6 +70,7 @@ export function createRobinhoodBroker(deps: {
   let cancelRetry: (() => void) | undefined;
   let retryDelay = 15_000;
   const calendar = createNyseCalendar();
+  const executionDispatch = createEquityPlacementDispatch(fetch);
 
   function cancelReconnect() {
     retryGeneration++;
@@ -178,7 +182,7 @@ export function createRobinhoodBroker(deps: {
       }
     });
     try {
-      await current.connect(new StreamableHttpTransport({ url: MCP_URL, authProvider: {
+      await current.connect(new StreamableHttpTransport({ url: MCP_URL, fetch: executionDispatch.fetch, authProvider: {
         async token() {
           const stored = await store.load();
           if (stored?.tokensExpireAt !== undefined && stored.tokensExpireAt <= clock.now() + 30_000) await refreshTokens();
@@ -243,6 +247,39 @@ export function createRobinhoodBroker(deps: {
   }
   async function mappedCall(name: string, args: Record<string, unknown>) {
     return responseObject(await call(name, validateArguments(findTool(tools, [name]), args)));
+  }
+  function equityConnection() {
+    const expectedClient = client;
+    const expectedTools = tools;
+    function assertCurrent() {
+      if (!expectedClient || expectedClient !== client || expectedTools !== tools || state.state !== "connected") {
+        throw new BrokerMappingError("Robinhood connection or tool schema changed.");
+      }
+    }
+    async function scoped(name: string, args: Record<string, unknown>) {
+      assertCurrent();
+      const output = await mappedCall(name, args);
+      assertCurrent();
+      return output;
+    }
+    return {
+      tools: expectedTools,
+      read: scoped,
+      async place(args: Record<string, unknown>, check: () => void) {
+        assertCurrent();
+        const ref = args.ref_id;
+        if (typeof ref !== "string") {
+          throw new BrokerMappingError("Invalid reviewed equity placement reference.");
+        }
+        const release = executionDispatch.arm(ref, (sending) => {
+          assertCurrent();
+          if (JSON.stringify(args) !== JSON.stringify(sending)) throw new BrokerMappingError("Reviewed equity payload changed.");
+          check();
+        });
+        try { return await scoped("place_equity_order", args); }
+        finally { release(); }
+      },
+    };
   }
   async function execution(intent: OrderIntent, phase: "review" | "place"): Promise<ExecutionOptions> {
     if (Number.isInteger(intent.quantity)) return {};
@@ -381,6 +418,7 @@ export function createRobinhoodBroker(deps: {
       if (isCryptoSymbol(intent.symbol)) return place(intent, {});
       return place(intent, await execution(intent, "place"));
     },
+    afterHoursEquityAdapter() { return createAfterHoursEquityAdapter(equityConnection, clock); },
     optionOrderAdapter(store) {
       const xsp = deps.config.LIVE_TRADING && deps.config.XSP_OPTIONS === true;
       const adapter = createRobinhoodOptionAdapter({

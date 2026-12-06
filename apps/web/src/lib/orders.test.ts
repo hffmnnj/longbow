@@ -1,14 +1,27 @@
 import { describe, expect, it } from "vitest";
-import type { OrderStatus } from "@rh/shared";
+import type { OrderRecord, OrderStatus } from "@rh/shared";
 import { fixtureOrder } from "./mock/fixtures.ts";
 import {
   STATUS_LABEL,
+  EXTENDED_PROTECTION_LABEL,
+  canReconcileEquity,
+  canSubmitReconcileEquity,
   expectedValuePct,
+  extendedProtectionCheckedLabel,
+  extendedProtectionDisplayGuidance,
+  extendedProtectionDisplayLabel,
+  extendedProtectionGuidance,
+  extendedProtectionOf,
+  extendedProtectionUnavailable,
   failedChecks,
   fractionalQuoteLabel,
+  freshReconcileEquityForm,
+  isBrokerOrderId,
   isCashSettledOption,
+  isAfterHoursOrder,
   isDoneOrderStatus,
   isOpenOrderStatus,
+  isPendingAfterHoursBuy,
   isOptionIntent,
   isValidLongOptionTicket,
   isValidOptionIntent,
@@ -28,6 +41,8 @@ import {
   optionTotal,
   optionTypeLabel,
   orderStatusLabel,
+  orderUncertaintyNote,
+  reconcileTicketSummary,
   ruleName,
 } from "./orders.ts";
 
@@ -134,6 +149,233 @@ describe("long option tickets", () => {
     expect(orderStatusLabel(held)).toBe("Held");
     const stockTriggering = fixtureOrder("s", "triggering");
     expect(orderStatusLabel(stockTriggering)).toBe("Stop firing");
+  });
+});
+
+describe("after-hours order status", () => {
+  const ahCheck = { rule: "market_hours_24h", ok: true, detail: "Robinhood 24 Hour Market: overnight, trading day 2026-12-07. Reducing sale only." };
+  const afterHours = (status: OrderStatus, overrides: Partial<Parameters<typeof fixtureOrder>[2]> = {}) => {
+    const base = fixtureOrder("ah", status, overrides);
+    return { ...base, verdict: { ...base.verdict, checks: [ahCheck, ...base.verdict.checks] } };
+  };
+
+  it("calls a triggering after-hours order with no error sending, not a stop firing", () => {
+    const sending = afterHours("triggering");
+    expect(isAfterHoursOrder(sending)).toBe(true);
+    expect(orderStatusLabel(sending)).toBe("Sending in progress");
+    expect(orderUncertaintyNote(sending)).toBeUndefined();
+  });
+
+  it("calls a triggering after-hours order with an error unconfirmed and warns a buy may have filled unprotected", () => {
+    const unconfirmed = afterHours("triggering", { error: "24 Hour Market submission is uncertain. Verify in Robinhood; do not retry." });
+    expect(orderStatusLabel(unconfirmed)).toBe("Submission unconfirmed");
+    const note = orderUncertaintyNote(unconfirmed);
+    expect(note).toContain("may have filled");
+    expect(note).toContain("cannot protect an unverified fill");
+    expect(note?.toLowerCase()).toContain("do not retry");
+    expect(unconfirmed.error).toContain("do not retry");
+  });
+
+  it("gives a sale the same unconfirmed label without the buy protection warning", () => {
+    const base = fixtureOrder("ah-sell", "triggering", { error: "uncertain" });
+    const sell = { ...afterHours("triggering", { error: "uncertain", intent: { ...base.intent, side: "sell" as const } }) };
+    expect(orderStatusLabel(sell)).toBe("Submission unconfirmed");
+    expect(orderUncertaintyNote(sell)).toContain("may have filled");
+    expect(orderUncertaintyNote(sell)).toContain("remaining shares may be unprotected");
+    expect(orderUncertaintyNote(sell)).toContain("triggered protective child");
+    expect(orderUncertaintyNote(sell)?.toLowerCase()).toContain("never retry");
+    expect(orderUncertaintyNote(sell)).not.toContain("cannot protect an unverified fill");
+  });
+
+  it("keeps regular triggering stocks as stop firing, with or without an error", () => {
+    const regular = fixtureOrder("reg", "triggering", { error: "uncertain" });
+    expect(isAfterHoursOrder(regular)).toBe(false);
+    expect(orderStatusLabel(regular)).toBe("Stop firing");
+    expect(orderUncertaintyNote(regular)).toBeUndefined();
+  });
+
+  it("keeps option semantics even if an after-hours check is present", () => {
+    const ticket = {
+      instrumentId: "10000000-0000-0000-0000-000000000001",
+      symbol: "AAPL",
+      expiration: "2026-12-18",
+      strikeCents: 15_000,
+      contractType: "put" as const,
+      side: "buy-to-open" as const,
+      contracts: 1,
+      limitCents: 175,
+    };
+    const base = fixtureOrder("opt-ah", "triggering", { error: "uncertain" });
+    const optOrder = afterHours("triggering", {
+      error: "uncertain",
+      intent: { ...base.intent, symbol: "AAPL", quantity: 1, limitPrice: 1.75, longOption: ticket },
+    });
+    expect(orderStatusLabel(optOrder)).toBe("Submission uncertain");
+    expect(orderUncertaintyNote(optOrder)).toBeUndefined();
+  });
+
+  it("does not flag after-hours orders in other statuses as unconfirmed", () => {
+    const submitted = afterHours("submitted", { error: "uncertain" });
+    expect(orderStatusLabel(submitted)).toBe("Submitted");
+    expect(orderUncertaintyNote(submitted)).toBeUndefined();
+  });
+});
+
+describe("extended protection", () => {
+  const now = Date.UTC(2026, 11, 7, 4, 0, 0);
+  const ahCheckForPending = () => ({ rule: "market_hours_24h", ok: true, detail: "overnight" });
+  const protForPending = () => ({ state: "awaiting_fill" as const, triggerPrice: 400, limitFloor: 398, remainingShares: 3, checkedAt: now - 60_000 });
+  const protection = (over: Record<string, unknown> = {}) => ({
+    state: "monitoring" as const,
+    triggerPrice: 400,
+    limitFloor: 398,
+    remainingShares: 3,
+    checkedAt: now - 60_000,
+    ...over,
+  });
+  const withProtection = (p: unknown) =>
+    ({ ...fixtureOrder("p", "filled"), extendedProtection: p }) as unknown as ReturnType<typeof fixtureOrder>;
+
+  it("labels every protection state", () => {
+    expect(EXTENDED_PROTECTION_LABEL).toEqual({
+      awaiting_fill: "Waiting for confirmed fill",
+      monitoring: "Best-effort local monitoring",
+      triggered: "Triggered; sale not confirmed",
+      unconfirmed: "Protection unconfirmed",
+      complete: "Protection complete",
+    });
+  });
+
+  it("never describes monitoring as guaranteed or broker-native", () => {
+    const guidance = extendedProtectionGuidance("monitoring");
+    expect(guidance).toContain("not a guaranteed or broker-native stop");
+    expect(extendedProtectionGuidance("triggered")).toContain("not confirmed");
+  });
+
+  it("reads a valid payload and shows trigger, floor, remaining and check age", () => {
+    const p = extendedProtectionOf(withProtection(protection()));
+    expect(p?.triggerPrice).toBe(400);
+    expect(p?.limitFloor).toBe(398);
+    expect(p?.remainingShares).toBe(3);
+    expect(p).not.toBeUndefined();
+    expect(extendedProtectionCheckedLabel(p!, now)).toBe("Last checked 1m ago");
+  });
+
+  it("marks old checks stale and never presents them as current", () => {
+    const stale = extendedProtectionOf(withProtection(protection({ checkedAt: now - 30 * 60_000 })))!;
+    expect(extendedProtectionCheckedLabel(stale, now)).toContain("(stale)");
+    expect(extendedProtectionCheckedLabel(stale, now)).toContain("Last checked");
+    const unchecked = extendedProtectionOf(withProtection(protection({ checkedAt: undefined })))!;
+    expect(extendedProtectionCheckedLabel(unchecked, now)).toBe("No check recorded");
+    const future = extendedProtectionOf(withProtection(protection({ checkedAt: now + 60_000 })))!;
+    expect(extendedProtectionCheckedLabel(future, now)).toContain("treat as stale");
+  });
+
+  it("downgrades stale monitoring to unconfirmed, keeping the last-check text", () => {
+    const fresh = extendedProtectionOf(withProtection(protection()))!;
+    expect(extendedProtectionDisplayLabel(fresh, now)).toBe("Best-effort local monitoring");
+    const stale = extendedProtectionOf(withProtection(protection({ checkedAt: now - 30 * 60_000 })))!;
+    expect(extendedProtectionDisplayLabel(stale, now)).toBe("Monitoring status unconfirmed");
+    expect(extendedProtectionCheckedLabel(stale, now)).toContain("(stale)");
+    const guidance = extendedProtectionDisplayGuidance(stale, now);
+    expect(guidance).toContain("treat monitoring as unconfirmed, not protection");
+    const absent = extendedProtectionOf(withProtection(protection({ checkedAt: undefined })))!;
+    expect(extendedProtectionDisplayLabel(absent, now)).toBe("Monitoring status unconfirmed");
+    const future = extendedProtectionOf(withProtection(protection({ checkedAt: now + 60_000 })))!;
+    expect(extendedProtectionDisplayLabel(future, now)).toBe("Monitoring status unconfirmed");
+    const triggered = extendedProtectionOf(withProtection(protection({ state: "triggered", checkedAt: now - 30 * 60_000 })))!;
+    expect(extendedProtectionDisplayLabel(triggered, now)).toBe("Triggered; sale not confirmed");
+  });
+
+  it("derives paused/unconfirmed when monitoring or triggered carries a parent error with shares remaining", () => {
+    const err = "Managed risk denied the protective sale; protection unavailable.";
+    for (const state of ["monitoring", "triggered"] as const) {
+      const p = extendedProtectionOf(withProtection(protection({ state })))!;
+      expect(extendedProtectionUnavailable(p, err)).toBe(true);
+      expect(extendedProtectionDisplayLabel(p, now, false, err)).toBe("Protection unconfirmed; monitoring paused");
+      const guidance = extendedProtectionDisplayGuidance(p, now, false, err);
+      expect(guidance).toContain(err);
+      expect(guidance).toContain("check the position in Robinhood");
+    }
+    // No shares left, a blank error, or a non-monitoring state keeps the
+    // ordinary label: the paused derivation needs all of its conditions.
+    const drained = extendedProtectionOf(withProtection(protection({ remainingShares: 0 })))!;
+    expect(extendedProtectionUnavailable(drained, err)).toBe(false);
+    expect(extendedProtectionDisplayLabel(drained, now, false, err)).toBe("Best-effort local monitoring");
+    const blank = extendedProtectionOf(withProtection(protection()))!;
+    expect(extendedProtectionUnavailable(blank, "  ")).toBe(false);
+    expect(extendedProtectionDisplayLabel(blank, now, false, "  ")).toBe("Best-effort local monitoring");
+    const complete = extendedProtectionOf(withProtection(protection({ state: "complete" })))!;
+    expect(extendedProtectionUnavailable(complete, err)).toBe(false);
+    // Pending orders keep their proposed-terms behavior, error or not.
+    const pending = extendedProtectionOf(withProtection(protForPending()))!;
+    expect(extendedProtectionDisplayLabel(pending, now, true, err)).toBe("Proposed local protection");
+  });
+
+  it("labels pending terms as proposed, not active or sent", () => {
+    const p = extendedProtectionOf(withProtection(protForPending()))!;
+    expect(extendedProtectionDisplayLabel(p, now, true)).toBe("Proposed local protection");
+    expect(extendedProtectionDisplayGuidance(p, now, true)).toContain("Not active until a fill is confirmed");
+    expect(extendedProtectionDisplayLabel(p, now)).toBe("Waiting for confirmed fill");
+  });
+
+  it("detects only pending after-hours buys for the approval gate", () => {
+    const buy = { ...fixtureOrder("b", "pending_approval"), verdict: { approved: true, isExit: false, checks: [ahCheckForPending()] } };
+    expect(isPendingAfterHoursBuy(buy)).toBe(true);
+    const sellBase = fixtureOrder("s", "pending_approval");
+    const sell = { ...sellBase, intent: { ...sellBase.intent, side: "sell" as const }, verdict: buy.verdict };
+    expect(isPendingAfterHoursBuy(sell)).toBe(false);
+    const submitted = { ...buy, status: "submitted" as const };
+    expect(isPendingAfterHoursBuy(submitted)).toBe(false);
+    expect(isPendingAfterHoursBuy(fixtureOrder("r", "pending_approval"))).toBe(false);
+  });
+
+  it("falls back to absent for old records, unknown states and malformed numbers", () => {
+    expect(extendedProtectionOf(fixtureOrder("old", "filled"))).toBeUndefined();
+    expect(extendedProtectionOf(withProtection(protection({ state: "bogus" })))).toBeUndefined();
+    expect(extendedProtectionOf(withProtection(protection({ triggerPrice: "400" })))).toBeUndefined();
+    expect(extendedProtectionOf(withProtection("nope"))).toBeUndefined();
+  });
+});
+
+describe("reconcile equity helpers", () => {
+  const ah = (status: OrderStatus, over: Partial<OrderRecord> = {}) => {
+    const base = fixtureOrder("ah", status, over);
+    return { ...base, verdict: { ...base.verdict, checks: [{ rule: "market_hours_24h", ok: true, detail: "overnight" }, ...base.verdict.checks] } };
+  };
+
+  it("validates broker order IDs as UUIDs, ignoring surrounding whitespace", () => {
+    expect(isBrokerOrderId("10000000-0000-4000-8000-000000000001")).toBe(true);
+    expect(isBrokerOrderId(" 10000000-0000-4000-8000-000000000001 ")).toBe(true);
+    expect(isBrokerOrderId("")).toBe(false);
+    expect(isBrokerOrderId("not-a-uuid")).toBe(false);
+    expect(isBrokerOrderId("10000000-0000-4000-8000-00000000001")).toBe(false);
+  });
+
+  it("offers reconciliation only for after-hours triggering orders with an error", () => {
+    expect(canReconcileEquity(ah("triggering", { error: "uncertain" }))).toBe(true);
+    expect(canReconcileEquity(ah("triggering"))).toBe(false);
+    expect(canReconcileEquity(fixtureOrder("r", "triggering", { error: "uncertain" }))).toBe(false);
+    expect(canReconcileEquity(ah("submitted", { error: "uncertain" }))).toBe(false);
+  });
+
+  it("starts every opening fresh: no carried-over broker ID or confirmation can submit", () => {
+    const uuid = "10000000-0000-4000-8000-000000000001";
+    // The filled, confirmed state a cancelled attempt would leave behind.
+    expect(canSubmitReconcileEquity({ brokerId: uuid, confirmed: true }, false)).toBe(true);
+    const fresh = freshReconcileEquityForm();
+    expect(fresh).toEqual({ brokerId: "", confirmed: false, error: null });
+    expect(canSubmitReconcileEquity(fresh, false)).toBe(false);
+  });
+
+  it("summarizes the exact local ticket without leaking any broker order ID", () => {
+    const brokerId = "20000000-0000-4000-8000-000000000002";
+    const summary = reconcileTicketSummary(ah("triggering", { error: "uncertain", brokerOrderId: brokerId }));
+    expect(summary).toContain("Buy");
+    expect(summary).toContain("MSFT");
+    expect(summary).toContain("413.20");
+    expect(summary).toContain("Created");
+    expect(summary).not.toContain(brokerId);
   });
 });
 

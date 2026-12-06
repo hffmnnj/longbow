@@ -2,14 +2,20 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:longbow/domain/orders.dart';
 import 'package:longbow/models/models.dart';
 
-OrderRecord _order(String id, OrderStatus status, {List<RiskCheck>? checks}) {
+OrderRecord _order(
+    String id,
+    OrderStatus status, {
+    List<RiskCheck>? checks,
+    String? error,
+    OrderSide side = OrderSide.buy,
+  }) {
   return OrderRecord(
     id: id,
     createdAt: 1,
     updatedAt: 1,
-    intent: const OrderIntent(
+    intent: OrderIntent(
       symbol: 'MSFT',
-      side: OrderSide.buy,
+      side: side,
       quantity: 3,
       orderType: OrderType.limit,
       limitPrice: 413.2,
@@ -29,8 +35,15 @@ OrderRecord _order(String id, OrderStatus status, {List<RiskCheck>? checks}) {
       checks: checks ?? const [],
     ),
     status: status,
+    error: error,
   );
 }
+
+const _ahCheck = RiskCheck(
+  rule: 'market_hours_24h',
+  ok: true,
+  detail: 'Robinhood 24 Hour Market: overnight, trading day 2026-12-07. Reducing sale only.',
+);
 
 void main() {
   test('orders_notionalMultipliesQuantityByLimitPrice', () {
@@ -273,6 +286,220 @@ void main() {
     expect(orderStatusLabel(optionAt(OrderStatus.triggering)), 'Submission uncertain');
     expect(orderStatusLabel(optionAt(OrderStatus.held)), 'Held');
     expect(orderStatusLabel(_order('s', OrderStatus.triggering)), 'Stop firing');
+  });
+
+  test('orders_afterHoursTriggeringWithoutErrorIsSendingNotStopFiring', () {
+    final sending = _order(
+      'ah',
+      OrderStatus.triggering,
+      checks: const [_ahCheck],
+    );
+    expect(isAfterHoursOrder(sending), isTrue);
+    expect(orderStatusLabel(sending), 'Sending in progress');
+    expect(orderUncertaintyNote(sending), isNull);
+  });
+
+  test('orders_afterHoursTriggeringWithErrorIsUnconfirmedBuyWarning', () {
+    final unconfirmed = _order(
+      'ah-buy',
+      OrderStatus.triggering,
+      checks: const [_ahCheck],
+      error: '24 Hour Market submission is uncertain. Verify in Robinhood; do not retry.',
+    );
+    expect(orderStatusLabel(unconfirmed), 'Submission unconfirmed');
+    final note = orderUncertaintyNote(unconfirmed);
+    expect(note, contains('may have filled'));
+    expect(note, contains('cannot protect an unverified fill'));
+    expect(note!.toLowerCase(), contains('do not retry'));
+  });
+
+  test('orders_afterHoursSaleUnconfirmedHasNoBuyProtectionWarning', () {
+    final sell = _order(
+      'ah-sell',
+      OrderStatus.triggering,
+      checks: const [_ahCheck],
+      error: 'uncertain',
+      side: OrderSide.sell,
+    );
+    expect(orderStatusLabel(sell), 'Submission unconfirmed');
+    expect(orderUncertaintyNote(sell), contains('may have filled'));
+    expect(orderUncertaintyNote(sell), contains('remaining shares may be unprotected'));
+    expect(orderUncertaintyNote(sell), contains('triggered protective child'));
+    expect(orderUncertaintyNote(sell)!.toLowerCase(), contains('never retry'));
+    expect(orderUncertaintyNote(sell), isNot(contains('cannot protect an unverified fill')));
+  });
+
+  test('orders_regularTriggeringStaysStopFiringEvenWithError', () {
+    final regular = _order('reg', OrderStatus.triggering, error: 'uncertain');
+    expect(isAfterHoursOrder(regular), isFalse);
+    expect(orderStatusLabel(regular), 'Stop firing');
+    expect(orderUncertaintyNote(regular), isNull);
+  });
+
+  test('orders_afterHoursNonTriggeringIsNotUnconfirmed', () {
+    final submitted = _order(
+      'ah-sub',
+      OrderStatus.submitted,
+      checks: const [_ahCheck],
+      error: 'uncertain',
+    );
+    expect(orderStatusLabel(submitted), 'Submitted');
+    expect(orderUncertaintyNote(submitted), isNull);
+  });
+
+  test('orders_extendedProtectionLabelsCoverEveryState', () {
+    expect(extendedProtectionLabels, {
+      ExtendedProtectionState.awaitingFill: 'Waiting for confirmed fill',
+      ExtendedProtectionState.monitoring: 'Best-effort local monitoring',
+      ExtendedProtectionState.triggered: 'Triggered; sale not confirmed',
+      ExtendedProtectionState.unconfirmed: 'Protection unconfirmed',
+      ExtendedProtectionState.complete: 'Protection complete',
+    });
+    expect(
+      extendedProtectionGuidance(ExtendedProtectionState.monitoring),
+      contains('not a guaranteed or broker-native stop'),
+    );
+  });
+
+  test('orders_extendedProtectionCheckedAgeIsPastTenseAndStaleAware', () {
+    const now = 1765000000000;
+    ExtendedProtection at(int? checkedAt) => ExtendedProtection(
+      state: ExtendedProtectionState.monitoring,
+      triggerPrice: 400,
+      limitFloor: 398,
+      remainingShares: 3,
+      checkedAt: checkedAt,
+    );
+    expect(extendedProtectionCheckedLabel(at(now - 60000), nowMs: now), 'Last checked 1m ago');
+    expect(
+      extendedProtectionCheckedLabel(at(now - 30 * 60000), nowMs: now),
+      contains('(stale)'),
+    );
+    expect(extendedProtectionCheckedLabel(at(null), nowMs: now), 'No check recorded');
+    expect(
+      extendedProtectionCheckedLabel(at(now + 60000), nowMs: now),
+      contains('treat as stale'),
+    );
+  });
+
+  test('orders_extendedProtectionOfFallsBackForAbsentAndMalformed', () {
+    final plain = _order('old', OrderStatus.filled);
+    expect(extendedProtectionOf(plain), isNull);
+    const good = ExtendedProtection(
+      state: ExtendedProtectionState.triggered,
+      triggerPrice: 400,
+      limitFloor: 398,
+      remainingShares: 3,
+      checkedAt: 1765000000000,
+    );
+    final guarded = plain.copyWith(extendedProtection: () => good);
+    expect(extendedProtectionOf(guarded)?.triggerPrice, 400);
+    final nan = plain.copyWith(
+      extendedProtection: () => ExtendedProtection(
+        state: ExtendedProtectionState.monitoring,
+        triggerPrice: double.nan,
+        limitFloor: 398,
+        remainingShares: 3,
+      ),
+    );
+    expect(extendedProtectionOf(nan), isNull);
+    // Clearing works explicitly; omitting the argument preserves, exactly
+    // like StatusResponse.copyWith(stockNight:).
+    expect(guarded.copyWith().extendedProtection, good);
+    expect(guarded.copyWith(extendedProtection: () => null).extendedProtection, isNull);
+    expect(extendedProtectionOf(guarded.copyWith(extendedProtection: () => null)), isNull);
+  });
+
+  test('orders_staleMonitoringReadsUnconfirmedNotActive', () {
+    const now = 1765000000000;
+    ExtendedProtection monitoringAt(int? checkedAt) => ExtendedProtection(
+      state: ExtendedProtectionState.monitoring,
+      triggerPrice: 400,
+      limitFloor: 398,
+      remainingShares: 3,
+      checkedAt: checkedAt,
+    );
+    expect(extendedProtectionDisplayLabel(monitoringAt(now - 60000), nowMs: now), 'Best-effort local monitoring');
+    final stale = monitoringAt(now - 30 * 60000);
+    expect(extendedProtectionDisplayLabel(stale, nowMs: now), 'Monitoring status unconfirmed');
+    expect(extendedProtectionCheckedLabel(stale, nowMs: now), contains('(stale)'));
+    expect(extendedProtectionDisplayGuidance(stale, nowMs: now), contains('treat monitoring as unconfirmed, not protection'));
+    expect(extendedProtectionDisplayLabel(monitoringAt(null), nowMs: now), 'Monitoring status unconfirmed');
+    expect(extendedProtectionDisplayLabel(monitoringAt(now + 60000), nowMs: now), 'Monitoring status unconfirmed');
+    final triggered = ExtendedProtection(
+      state: ExtendedProtectionState.triggered,
+      triggerPrice: 400,
+      limitFloor: 398,
+      remainingShares: 3,
+      checkedAt: now - 30 * 60000,
+    );
+    expect(extendedProtectionDisplayLabel(triggered, nowMs: now), 'Triggered; sale not confirmed');
+  });
+
+  test('orders_erroredMonitoringOrTriggeredReadsPausedUnconfirmed', () {
+    const now = 1765000000000;
+    const err = 'Managed risk denied the protective sale; protection unavailable.';
+    ExtendedProtection protectionAt(ExtendedProtectionState state, {double remaining = 3}) =>
+        ExtendedProtection(
+          state: state,
+          triggerPrice: 400,
+          limitFloor: 398,
+          remainingShares: remaining,
+          checkedAt: now - 60000,
+        );
+    for (final state in [ExtendedProtectionState.monitoring, ExtendedProtectionState.triggered]) {
+      final p = protectionAt(state);
+      expect(extendedProtectionUnavailable(p, err), isTrue);
+      expect(extendedProtectionDisplayLabel(p, nowMs: now, parentError: err), 'Protection unconfirmed; monitoring paused');
+      final guidance = extendedProtectionDisplayGuidance(p, nowMs: now, parentError: err);
+      expect(guidance, contains(err));
+      expect(guidance, contains('check the position in Robinhood'));
+    }
+    // No shares left, a blank error, or another state keeps the ordinary label.
+    final drained = protectionAt(ExtendedProtectionState.monitoring, remaining: 0);
+    expect(extendedProtectionUnavailable(drained, err), isFalse);
+    expect(extendedProtectionDisplayLabel(drained, nowMs: now, parentError: err), 'Best-effort local monitoring');
+    final fresh = protectionAt(ExtendedProtectionState.monitoring);
+    expect(extendedProtectionUnavailable(fresh, '  '), isFalse);
+    expect(extendedProtectionDisplayLabel(fresh, nowMs: now, parentError: '  '), 'Best-effort local monitoring');
+    final complete = protectionAt(ExtendedProtectionState.complete);
+    expect(extendedProtectionUnavailable(complete, err), isFalse);
+    // Pending orders keep their proposed-terms behavior, error or not.
+    expect(extendedProtectionDisplayLabel(fresh, nowMs: now, pendingApproval: true, parentError: err), 'Proposed local protection');
+  });
+
+  test('orders_pendingAfterHoursBuyGateOnlyForBuys', () {
+    final buy = _order('b', OrderStatus.pendingApproval, checks: const [_ahCheck]);
+    expect(isPendingAfterHoursBuy(buy), isTrue);
+    final sell = _order('s', OrderStatus.pendingApproval, checks: const [_ahCheck], side: OrderSide.sell);
+    expect(isPendingAfterHoursBuy(sell), isFalse);
+    final submitted = _order('sub', OrderStatus.submitted, checks: const [_ahCheck]);
+    expect(isPendingAfterHoursBuy(submitted), isFalse);
+    final regular = _order('r', OrderStatus.pendingApproval);
+    expect(isPendingAfterHoursBuy(regular), isFalse);
+    // Pending display label: proposed terms, not an already-sent fill wait.
+    const p = ExtendedProtection(state: ExtendedProtectionState.awaitingFill, triggerPrice: 400, limitFloor: 398, remainingShares: 3);
+    expect(extendedProtectionDisplayLabel(p, pendingApproval: true), 'Proposed local protection');
+    expect(extendedProtectionDisplayGuidance(p, pendingApproval: true), contains('Not active until a fill is confirmed'));
+    expect(extendedProtectionDisplayLabel(p), 'Waiting for confirmed fill');
+  });
+
+  test('orders_reconcileEquityHelpersGateAndValidate', () {
+    expect(isBrokerOrderId('10000000-0000-4000-8000-000000000001'), isTrue);
+    expect(isBrokerOrderId(' 10000000-0000-4000-8000-000000000001 '), isTrue);
+    expect(isBrokerOrderId(''), isFalse);
+    expect(isBrokerOrderId('not-a-uuid'), isFalse);
+    final unconfirmed = _order('ah', OrderStatus.triggering, checks: const [_ahCheck], error: 'uncertain');
+    expect(canReconcileEquity(unconfirmed), isTrue);
+    final sending = _order('ah2', OrderStatus.triggering, checks: const [_ahCheck]);
+    expect(canReconcileEquity(sending), isFalse);
+    final regular = _order('r', OrderStatus.triggering, error: 'uncertain');
+    expect(canReconcileEquity(regular), isFalse);
+    final summary = reconcileTicketSummary(unconfirmed);
+    expect(summary, contains('Buy'));
+    expect(summary, contains('MSFT'));
+    expect(summary, contains('413.20'));
+    expect(summary, contains('Created'));
   });
 
   test('orders_statusLabelCoversEveryStatus', () {

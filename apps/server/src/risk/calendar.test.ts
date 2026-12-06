@@ -1,10 +1,65 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createNyseCalendar } from "./calendar.ts";
+import { createNyseCalendar, equityExtendedSession } from "./calendar.ts";
 
 const calendar = createNyseCalendar();
 /** 2026-11-02 10:05 ET (EST, after the Nov 1 fallback): Monday morning session. */
 const MONDAY_OPEN = Date.UTC(2026, 10, 2, 15, 5, 0);
+
+describe("Robinhood 24 Hour Market calendar", () => {
+  const clockAt = (iso: string) => calendar.clock(Date.parse(iso));
+  const sessionAt = (iso: string) => equityExtendedSession(clockAt(iso));
+
+  it("opens the documented night, pre-market and 13:00–17:00 ET post-market for a covered half-day", () => {
+    const nightStart = "2026-12-24T01:00:00Z"; // 20:00 ET on Dec 23.
+    const preStart = "2026-12-24T09:00:00Z";
+    const regularOpen = "2026-12-24T14:30:00Z";
+    const postStart = "2026-12-24T18:00:00Z";
+    const postEnd = "2026-12-24T22:00:00Z";
+    const windows = [
+      { opens: nightStart, ends: preStart, kind: "overnight" },
+      { opens: preStart, ends: regularOpen, kind: "pre" },
+      { opens: postStart, ends: postEnd, kind: "post" },
+    ];
+    for (const { opens, ends, kind } of windows) {
+      const expected = { kind, tradingDay: "2026-12-24", openedAt: Date.parse(opens), endsAt: Date.parse(ends) };
+      assert.deepEqual(sessionAt(opens), expected, opens);
+      assert.deepEqual(equityExtendedSession(calendar.clock(Date.parse(ends) - 1)), expected, ends);
+      assert.equal(clockAt(opens).isOpen, false, opens);
+    }
+    assert.equal(sessionAt(regularOpen), undefined);
+    assert.equal(clockAt(regularOpen).isOpen, true);
+    assert.equal(sessionAt(postEnd), undefined);
+    assert.equal(clockAt(postEnd).isOpen, false);
+  });
+
+  it("does not infer an overnight start on a full holiday, before a holiday, nor on Friday or Saturday night", () => {
+    for (const closed of [
+      "2026-11-27T01:00:00Z", // Thanksgiving evening, before a covered half-day.
+      "2026-12-25T01:00:00Z", // Christmas Eve 20:00 ET.
+      "2026-12-26T01:00:00Z", // Christmas evening.
+      "2026-12-05T01:00:00Z", // Ordinary Friday 20:00 ET.
+      "2026-12-06T01:00:00Z", // Saturday 20:00 ET.
+      "2026-09-07T00:00:00Z", // Sunday 20:00 ET before Labor Day.
+    ]) assert.equal(sessionAt(closed), undefined, closed);
+  });
+
+  it("preserves normal 20:00 post-close and converts summer and winter New York windows to UTC", () => {
+    assert.equal(sessionAt("2026-12-23T23:00:00Z")?.endsAt, Date.parse("2026-12-24T01:00:00Z"));
+    assert.equal(sessionAt("2025-07-03T17:00:00Z")?.endsAt, Date.parse("2025-07-03T21:00:00Z"));
+    assert.equal(sessionAt("2025-07-03T21:00:00Z"), undefined);
+    for (const [opens, ends] of [
+      ["2026-03-09T00:00:00Z", "2026-03-09T08:00:00Z"], // Spring-forward Sunday.
+      ["2026-11-02T01:00:00Z", "2026-11-02T09:00:00Z"], // Fall-back Sunday.
+    ] as const) {
+      assert.equal(equityExtendedSession(calendar.clock(Date.parse(opens) - 1)), undefined);
+      const session = sessionAt(opens);
+      assert.equal(session?.kind, "overnight");
+      assert.equal(session?.endsAt, Date.parse(ends));
+      assert.equal(sessionAt(ends)?.kind, "pre");
+    }
+  });
+});
 
 describe("nyse calendar", () => {
   it("is open during the regular session after the DST fallback", () => {

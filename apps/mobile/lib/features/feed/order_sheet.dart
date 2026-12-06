@@ -57,9 +57,18 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
     final validOption = isValidOptionIntent(i);
     final problem = isOption ? optionProblem(i) : null;
     final c = context.lb;
+    final uncertainty = orderUncertaintyNote(order);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (uncertainty != null) ...[
+          OrderUncertaintyBox(order: order),
+          const SizedBox(height: LbSpace.gap),
+        ],
+        if (extendedProtectionOf(order) != null) ...[
+          ExtendedProtectionBox(order: order),
+          const SizedBox(height: LbSpace.gap),
+        ],
         if (pending)
           OrderCard(order: order)
         else if (isOption && ticket != null && validOption) ...[
@@ -71,7 +80,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
               SideBadge(i.side.name),
               StatusChip(optionBadgeLabel(ticket), tone: StatusTone.live, showIcon: false),
               TickerLink(i.symbol, style: LbText.number(context, size: 16, weight: FontWeight.w600)),
-              StatusChip(orderStatusLabel(order), tone: orderStatusTone(order.status)),
+              StatusChip(orderStatusLabel(order), tone: orderStatusToneFor(order)),
               Text(etStamp(order.createdAt), style: LbText.number(context, size: 12, weight: FontWeight.w400, color: c.mutedForeground)),
             ],
           ),
@@ -108,7 +117,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
           SectionLabel('Thesis'),
           const SizedBox(height: 4),
           Text(i.thesis, style: Theme.of(context).textTheme.bodyMedium!.copyWith(fontSize: 14, height: 1.45)),
-          if (order.error != null && order.error!.isNotEmpty) ...[
+          if (uncertainty == null && order.error != null && order.error!.isNotEmpty) ...[
             const SizedBox(height: LbSpace.gap),
             Text(order.error!, style: Theme.of(context).textTheme.bodyMedium!.copyWith(color: c.loss)),
           ],
@@ -127,7 +136,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
               SideBadge(i.side.name),
               const StatusChip('Option', tone: StatusTone.warn, showIcon: false),
               TickerLink(i.symbol, style: LbText.number(context, size: 16, weight: FontWeight.w600)),
-              StatusChip(orderStatusLabel(order), tone: orderStatusTone(order.status)),
+              StatusChip(orderStatusLabel(order), tone: orderStatusToneFor(order)),
               Text(etStamp(order.createdAt), style: LbText.number(context, size: 12, weight: FontWeight.w400, color: c.mutedForeground)),
             ],
           ),
@@ -141,7 +150,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
           SectionLabel('Thesis'),
           const SizedBox(height: 4),
           Text(i.thesis, style: Theme.of(context).textTheme.bodyMedium!.copyWith(fontSize: 14, height: 1.45)),
-          if (order.error != null && order.error!.isNotEmpty) ...[
+          if (uncertainty == null && order.error != null && order.error!.isNotEmpty) ...[
             const SizedBox(height: LbSpace.gap),
             Text(order.error!, style: Theme.of(context).textTheme.bodyMedium!.copyWith(color: c.loss)),
           ],
@@ -159,7 +168,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
             children: [
               SideBadge(i.side.name),
               TickerLink(i.symbol, style: LbText.number(context, size: 16, weight: FontWeight.w600)),
-              StatusChip(orderStatusLabel(order), tone: orderStatusTone(order.status)),
+              StatusChip(orderStatusLabel(order), tone: orderStatusToneFor(order)),
               Text(etStamp(order.createdAt), style: LbText.number(context, size: 12, weight: FontWeight.w400, color: c.mutedForeground)),
             ],
           ),
@@ -192,7 +201,7 @@ class _OrderSheetBodyState extends ConsumerState<OrderSheetBody> {
           SectionLabel('Thesis'),
           const SizedBox(height: 4),
           Text(i.thesis, style: Theme.of(context).textTheme.bodyMedium!.copyWith(fontSize: 14, height: 1.45)),
-          if (order.error != null && order.error!.isNotEmpty) ...[
+          if (uncertainty == null && order.error != null && order.error!.isNotEmpty) ...[
             const SizedBox(height: LbSpace.gap),
             Text(order.error!, style: Theme.of(context).textTheme.bodyMedium!.copyWith(color: c.loss)),
           ],
