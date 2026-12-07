@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as CTX } from "@earendil-works/chord/context";
@@ -150,7 +151,7 @@ async function populate(conversation: Conversation): Promise<void> {
   }
 }
 
-for (const scenario of ["native", "network failure", "invalid response", "meta", "other codex model", "child"] as const) {
+for (const scenario of ["native", "network failure", "invalid response", "meta", "other codex model", "child", "embedded malformed marker"] as const) {
   test(`pi-durable compaction integration: ${scenario}`, async () => {
     let triggers = 0;
     let summaries = 0;
@@ -182,8 +183,15 @@ for (const scenario of ["native", "network failure", "invalid response", "meta",
     registry.install(nativeCompactionExtension(log));
     const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { compaction: { enabled: false, keepRecentTokens: 50 } } }, CTX);
     try {
-      const root = await harness.root(CTX, { agent: { model: scenario === "meta" ? { ...modelRef, provider: "meta" } : scenario === "other codex model" ? { ...modelRef, modelId: "gpt-6.1-terra" } : modelRef } });
+      const nonnative = scenario === "other codex model" || scenario === "embedded malformed marker";
+      const root = await harness.root(CTX, { agent: { model: scenario === "meta" ? { ...modelRef, provider: "meta" } : nonnative ? { ...modelRef, modelId: "gpt-6.1-terra" } : modelRef } });
       const conversation = scenario === "child" ? await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: modelRef } }, CTX) : root;
+      if (scenario === "embedded malformed marker") {
+        const prior = await conversation.submit({ type: "write", entry: { kind: "test.history", model: [{
+          role: "user", timestamp: 0, content: [{ type: "text", text: "A prior transcript includes [LONGBOW_CODEX_COMPACTION_V1:truncated" }],
+        }] } }, CTX);
+        await prior.wait(CTX);
+      }
       await populate(conversation);
       const task = await conversation.compact(undefined, CTX);
       const settled = await harness.waitForTask(task, CTX);
@@ -201,6 +209,12 @@ for (const scenario of ["native", "network failure", "invalid response", "meta",
         assert.equal(triggers, 2);
         assert.equal(summaries, 0);
         assert.equal(infos.length, 2);
+      } else if (scenario === "embedded malformed marker") {
+        assert.deepEqual(settled.state.outcome, { status: "completed", result: {} });
+        assert.equal(triggers, 0);
+        assert.equal(summaries, 0);
+        assert.equal(view.head, undefined);
+        assert.ok(text.includes("A prior transcript includes"));
       } else {
         const fallback = scenario === "network failure" || scenario === "invalid response";
         assert.equal(triggers, fallback ? 1 : 0);
@@ -213,4 +227,85 @@ for (const scenario of ["native", "network failure", "invalid response", "meta",
       await harness.close(CTX);
     }
   });
+}
+
+for (const scenario of ["network failure", "invalid response", "abort", "model switch", "child fork"] as const) {
+  test(`pi-durable preserves an existing native checkpoint on ${scenario}`, { timeout: 10_000 }, async ({ signal: testSignal }) => {
+    const nativeInputs: unknown[][] = [];
+    const textInputs: unknown[][] = [];
+    const abortableRequestStarted = Promise.withResolvers<void>();
+    const { models } = await testModels(async (_url, init) => {
+      const { input } = await requestBody(init);
+      assert.ok(Array.isArray(input));
+      if (input.at(-1)?.type !== "compaction_trigger") {
+        textInputs.push(input);
+        return textSse();
+      }
+      nativeInputs.push(input);
+      if (nativeInputs.length === 1) return compactSse();
+      if (scenario === "network failure") throw new Error("private transport detail");
+      if (scenario === "invalid response") return compactSse([]);
+      if (scenario === "abort") {
+        const signal = init?.signal;
+        assert.ok(signal);
+        const aborted = once(signal, "abort", { signal: testSignal });
+        abortableRequestStarted.resolve();
+        await aborted;
+        signal.throwIfAborted();
+      }
+      throw new Error("unexpected native compaction");
+    });
+    const warnings: unknown[] = [];
+    const log: Logger = { info() {}, warn: (message, fields) => { warnings.push({ message, fields }); }, error() {}, child() { return this; } };
+    const registry = createRegistry();
+    registry.install(nativeCompactionExtension(log));
+    const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { compaction: { enabled: false, keepRecentTokens: 50 } } }, CTX);
+    try {
+      const root = await harness.root(CTX, { agent: { model: modelRef } });
+      await populate(root);
+      const first = await harness.waitForTask(await root.compact(undefined, CTX), CTX);
+      assert.equal(first.state.outcome.status, "completed");
+      const checkpoint = (await root.context(CTX)).head;
+      assert.ok(checkpoint);
+      assert.deepEqual(checkpoint.model?.[0]?.content, [{ type: "text", text: wrapped(encodeCheckpoint(item)) }]);
+      assert.equal(nativeInputs.length, 1);
+
+      const conversation = scenario === "child fork"
+        ? await root.fork(checkpoint.id, { ownership: { kind: "ownerless" }, agent: { model: modelRef } }, CTX)
+        : root;
+      if (scenario === "model switch") await conversation.configure({ model: { ...modelRef, modelId: "gpt-6.1-terra" } }, CTX);
+      await populate(conversation);
+      const before = await conversation.context(CTX);
+      assert.equal(before.head?.id, checkpoint.id);
+
+      const task = await conversation.compact(undefined, CTX);
+      const settle = harness.waitForTask(task, CTX);
+      if (scenario === "abort") {
+        await Promise.race([abortableRequestStarted.promise, settle.then(() => assert.fail("compaction settled before its request could be aborted"))]);
+        assert.equal(await harness.abortTask(task, CTX), "marked");
+      }
+      assert.deepEqual((await settle).state.outcome, scenario === "abort" ? { status: "aborted" } : { status: "completed", result: {} });
+      assert.deepEqual(await conversation.context(CTX), before);
+      assert.equal(textInputs.length, 0, "the built-in summarizer never sees this context");
+      if (scenario === "model switch" || scenario === "child fork") {
+        assert.equal(nativeInputs.length, 1, "this conversation must not try native compaction");
+      } else {
+        assert.equal(nativeInputs.length, 2);
+        assert.deepEqual(nativeInputs[1]?.filter(isCompactionItem), [item]);
+      }
+
+      if (scenario === "model switch") await conversation.configure({ model: modelRef }, CTX);
+      const resumed = await conversation.submit({ type: "continue" }, CTX);
+      assert.equal((await resumed.wait(CTX)).status, "done");
+      assert.equal(textInputs.length, 1, "ordinary generation continues after compaction was declined or aborted");
+      assert.deepEqual(textInputs[0]?.filter(isCompactionItem), [item]);
+      assert.doesNotMatch(JSON.stringify([...nativeInputs, ...textInputs, ...warnings]), /LONGBOW_CODEX_COMPACTION|private transport detail/);
+    } finally {
+      await harness.close(CTX);
+    }
+  });
+}
+
+function isCompactionItem(entry: unknown): boolean {
+  return typeof entry === "object" && entry !== null && "type" in entry && entry.type === "compaction";
 }

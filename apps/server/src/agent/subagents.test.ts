@@ -120,17 +120,22 @@ function routeFor(childAnswer: string): FauxResponseStep {
   };
 }
 
-function installTestRegistry(tokensPerSecond?: number) {
+function installTestRegistry(tokensPerSecond?: number, solHelper = false) {
   const faux = fauxProvider(tokensPerSecond === undefined ? {} : { tokensPerSecond });
   const models = createModels();
   models.setProvider(faux.provider);
+  if (solHelper) {
+    const sol = fauxProvider({ provider: "openai-codex", models: [{ id: "gpt-6.2-sol", contextWindow: 500000 }] });
+    sol.setResponses([fauxAssistantMessage(CHILD_ANSWER)]);
+    models.setProvider(sol.provider);
+  }
   const registry = createRegistry();
   registry.install(defineExtension({ name: "trading", tools: [quoteTool, submitOrderTool] }));
   registry.install(defineExtension({ name: "probe-ext", tools: [probeTool] }));
   registry.install(createSubagentExtension({
     log: silentLog,
     excludedTools: EXCLUDED,
-    model: { provider: "faux", modelId: "faux-1" },
+    model: solHelper ? { provider: "openai-codex", modelId: "gpt-6.2-sol" } : { provider: "faux", modelId: "faux-1" },
     thinkingLevel: "low",
   }));
   return { faux, models, registry };
@@ -158,6 +163,22 @@ async function collectChildIds(harness: Harness, rootId: ConversationId): Promis
 }
 
 describe("subagent delegate tool", () => {
+  it("uses the original compaction threshold for a Sol helper", async () => {
+    const { faux, models, registry } = installTestRegistry(undefined, true);
+    faux.setResponses(Array.from({ length: 10 }, () => routeFor(CHILD_ANSWER)));
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
+    try {
+      const root = await harness.root(context, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
+      const { ids, stop } = await collectChildIds(harness, root.id);
+      try {
+        assert.equal((await (await root.submit({ type: "input", content: "Please delegate a fact base on SPY." }, context)).wait(context)).status, "done");
+        await harness.waitForIdle(context);
+        assert.equal(ids.length, 1);
+        const child = await harness.conversation(ids[0]!, context);
+        assert.equal((await child!.agent(context)).compaction?.modelOverrides?.["openai-codex/gpt-6.2-sol"]?.backgroundTokens, 32768);
+      } finally { await stop(); }
+    } finally { await harness.close(context); }
+  });
   it("creates one owned child with role instructions and without excluded tools", async () => {
     const { faux, models, registry } = installTestRegistry();
     faux.setResponses(Array.from({ length: 20 }, () => routeFor(CHILD_ANSWER)));

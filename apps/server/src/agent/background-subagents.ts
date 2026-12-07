@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { SubagentRole, SubagentRun } from "@rh/shared";
 import type { Logger } from "../ports.ts";
+import { helperCompaction } from "./compaction-policy.ts";
 import {
   DEFAULT_SUBAGENT_MODEL,
   DELEGATE_TOOL_NAME,
@@ -320,7 +321,9 @@ export function createBackgroundSubagentExtension(deps: BackgroundSubagentExtens
 
       // Names the parent actually has; the stored filter only uses names, so
       // unknown or uninstalled names are harmless.
-      const installed = new Set((await api.agent(context)).callable.map((tool) => tool.name));
+      const parent = await api.agent(context);
+      const installed = new Set(parent.callable.map((tool) => tool.name));
+      const childModel = deps.model ?? DEFAULT_SUBAGENT_MODEL;
       const removed = [...deps.excludedTools, BACKGROUND_SUBAGENT_TOOL_NAME, DELEGATE_TOOL_NAME]
         .filter((toolName) => installed.has(toolName))
         .map((toolName) => ({ name: toolName }) as ToolRegistration);
@@ -355,7 +358,8 @@ export function createBackgroundSubagentExtension(deps: BackgroundSubagentExtens
           // The helpers extension and the one-shot delegate extension are both
           // removed so background helpers cannot delegate further.
           await configure(tx, child.id, {
-            model: { ...(deps.model ?? DEFAULT_SUBAGENT_MODEL) },
+            model: { ...childModel },
+            compaction: helperCompaction(childModel, parent.compaction),
             thinkingLevel: deps.thinkingLevel ?? "xhigh",
             extensions: { remove: [extension, { name: SUBAGENT_EXTENSION_NAME } as Extension] },
             tools: { remove: removed },

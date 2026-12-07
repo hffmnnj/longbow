@@ -195,11 +195,17 @@ function installTestRegistry(options?: {
   tokensPerSecond?: number;
   alphaAnswer?: string;
   extraTools?: Array<ToolRegistration>;
+  solHelper?: boolean;
 }) {
   const faux = fauxProvider(options?.tokensPerSecond === undefined ? {} : { tokensPerSecond: options.tokensPerSecond });
   faux.setResponses(Array.from({ length: 40 }, () => route(options?.alphaAnswer ?? ANSWER_ALPHA)));
   const models = createModels();
   models.setProvider(faux.provider);
+  if (options?.solHelper) {
+    const sol = fauxProvider({ provider: "openai-codex", models: [{ id: "gpt-6.2-sol", contextWindow: 500000 }] });
+    sol.setResponses([fauxAssistantMessage(ANSWER_ALPHA)]);
+    models.setProvider(sol.provider);
+  }
   const registry = createRegistry();
   registry.install(defineExtension({ name: "trading", tools: [quoteTool, submitOrderTool, delegateStubTool] }));
   registry.install(defineExtension({ name: "probe-ext", tools: [probeTool] }));
@@ -211,7 +217,7 @@ function installTestRegistry(options?: {
     createBackgroundSubagentExtension({
       log: silentLog,
       excludedTools: EXCLUDED,
-      model: { provider: "faux", modelId: "faux-1" },
+      model: options?.solHelper ? { provider: "openai-codex", modelId: "gpt-6.2-sol" } : { provider: "faux", modelId: "faux-1" },
       thinkingLevel: "low",
       ...(options?.maxWorking === undefined ? {} : { maxWorking: options.maxWorking }),
       onRun: (run) => {
@@ -344,6 +350,21 @@ async function waitForTerminalRuns(
 }
 
 describe("background subagent tool", () => {
+  it("uses the original compaction threshold for a Sol background helper", async () => {
+    const { models, registry } = installTestRegistry({ solHelper: true });
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
+    try {
+      const root = await harness.root(context, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
+      const { ids, stop } = await collectChildIds(harness, root.id);
+      try {
+        assert.equal((await (await root.submit({ type: "input", content: "TRIGGER-SPAWN-ALPHA please." }, context)).wait(context)).status, "done");
+        await waitForTranscript(root, ANSWER_ALPHA, 3000);
+        assert.equal(ids.length, 1);
+        const child = await harness.conversation(ids[0]!, context);
+        assert.equal((await child!.agent(context)).compaction?.modelOverrides?.["openai-codex/gpt-6.2-sol"]?.backgroundTokens, 32768);
+      } finally { await stop(); }
+    } finally { await harness.close(context); }
+  });
   it("spawns one owned child and its answer reaches the parent as a follow-up", async () => {
     const { models, registry, runs } = installTestRegistry();
     const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
