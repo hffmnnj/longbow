@@ -41,31 +41,33 @@ export function comparisonReading(suite: SimSuite): string {
 
 export function createSimToolsExtension({ sim, suites }: { sim: SimService; suites?: SuiteService }): Extension {
   return defineExtension({ name: "simulations", tools: [
-    defineTool({ name: "sim_start", description: "Test a strategy with a Muse agent and the order gate in an accelerated paper account. One run at a time; no real orders. Allow roughly 1–3 minutes per cycle. Historical mode blocks new entries when earnings blackout is enabled because point-in-time schedules are unavailable. Blind and bootstrap modes are price-only and do not evaluate the earnings blackout. Prefer them for strategy tests and use sim_suite_start for paired comparisons.",
+    defineTool({ name: "sim_start", description: "Test a strategy with an agent and the order gate in an accelerated paper account. One run at a time; no real orders. The run uses the configured subagent model (Muse Spark by default); pass model: \"main\" for the lead model. Allow roughly 1–3 minutes per cycle. Historical mode blocks new entries when earnings blackout is enabled because point-in-time schedules are unavailable. Blind and bootstrap modes are price-only and do not evaluate the earnings blackout. Prefer them for strategy tests and use sim_suite_start for paired comparisons.",
       parameters: Type.Object({ days: Type.Integer({ minimum: 1, maximum: 20 }), startDate: Type.Optional(Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" })),
         scenario: Type.Optional(Type.String()), mode: Type.Optional(ModeParam), seed: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647 })),
         execution: Type.Optional(ExecutionParam), model: Type.Optional(ModelParam),
         cyclesPerDay: Type.Optional(Type.Union([Type.Literal(2), Type.Literal(3), Type.Literal(4)])), strategy: Type.String({ maxLength: 2000 }),
         watchlist: Type.Optional(Type.Array(Type.String({ pattern: "^[A-Z.]{1,10}$" }), { minItems: 1, maxItems: 30 })) }),
-      structuredOutputSchema: Type.Object({ id: Type.String(), status: Type.String(), estimatedMinutes: Type.Number() }),
+      structuredOutputSchema: Type.Object({ id: Type.String(), status: Type.String(), model: ModelParam, estimatedMinutes: Type.Number() }),
       async execute(args) {
         if (sim.list().some((run) => run.status === "running" || run.status === "queued")) throw new Error("A simulation is already active");
         const startDate = args.startDate ?? (args.scenario !== undefined || args.mode === "bootstrap" ? undefined : await sim.defaultStartDate(args.days));
         const run = await sim.start({ days: args.days, startingCash: 1200, cyclesPerDay: args.cyclesPerDay ?? 2,
-          mode: args.mode ?? "historical", execution: args.execution ?? "realistic", model: args.model ?? "main",
+          mode: args.mode ?? "historical", execution: args.execution ?? "realistic", model: args.model ?? "subagent",
           ...(args.scenario === undefined ? {} : { scenario: args.scenario }),
           ...(startDate === undefined ? {} : { startDate }),
           ...(args.seed === undefined ? {} : { seed: args.seed }),
           strategy: args.strategy, ...(args.watchlist === undefined ? {} : { watchlist: args.watchlist }) }, "agent");
-        const result = { id: run.id, status: run.status, estimatedMinutes: (args.days * (args.cyclesPerDay ?? 2) + 1) * 2 };
+        const result = { id: run.id, status: run.status, model: run.config.model, estimatedMinutes: (args.days * (args.cyclesPerDay ?? 2) + 1) * 2 };
         return { output: [{ type: "text", text: JSON.stringify(result) }], structuredOutput: jsonValue(result) };
       } }),
-    defineTool({ name: "sim_results", description: "Read simulation progress, risk-adjusted metrics, equity, fills and the last five journal decisions. The optional priorCloseExposureBenchmarkReturnPct starts in cash and weights each later market return by the account's previous closing exposure, without trading costs. Use it as context, not as attribution or trade-selection alpha. Simulations are not reliable predictions of live performance.",
+    defineTool({ name: "sim_results", description: "Read simulation progress, risk-adjusted metrics, equity, fills and the last five journal decisions. The model field names the model the run recorded, so subagent and lead-model evidence stay distinct; older runs saved before it was recorded report null. The optional priorCloseExposureBenchmarkReturnPct starts in cash and weights each later market return by the account's previous closing exposure, without trading costs. Use it as context, not as attribution or trade-selection alpha. Simulations are not reliable predictions of live performance.",
       parameters: Type.Object({ id: Type.String() }), replay: "safe",
-      structuredOutputSchema: Type.Object({ id: Type.String(), status: Type.String(), progress: Type.Any(), metrics: Type.Any(), equity: Type.Any(), fills: Type.Array(Type.Any()), journal: Type.Array(Type.String()), error: Type.Union([Type.String(), Type.Null()]) }),
+      structuredOutputSchema: Type.Object({ id: Type.String(), status: Type.String(), model: Type.Union([ModelParam, Type.Null()]), progress: Type.Any(), metrics: Type.Any(), equity: Type.Any(), fills: Type.Array(Type.Any()), journal: Type.Array(Type.String()), error: Type.Union([Type.String(), Type.Null()]) }),
       async execute({ id }) {
         const run = sim.get(id); if (run === undefined) throw new Error("Unknown simulation");
-        const result = { id, status: run.status, progress: run.progress, metrics: run.metrics ?? null,
+        // The loader returns saved configs as-is, so a run started before model was recorded has none; never infer one.
+        const model = (run.config as { model?: "main" | "subagent" }).model ?? null;
+        const result = { id, status: run.status, model, progress: run.progress, metrics: run.metrics ?? null,
           equity: { first: run.equity[0] ?? null, last: run.equity.at(-1) ?? null, days: run.equity.length }, fills: run.fills,
           journal: sim.journal(id).slice(0, 5).map((entry) => entry.summary), error: run.error ?? null };
         return { output: [{ type: "text", text: JSON.stringify(result) }], structuredOutput: jsonValue(result) };
