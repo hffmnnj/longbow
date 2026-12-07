@@ -14,6 +14,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { Logger } from "../ports.ts";
+import { helperCompaction } from "./compaction-policy.ts";
 
 export const SUBAGENT_EXTENSION_NAME = "subagents";
 export const DELEGATE_TOOL_NAME = "delegate";
@@ -177,7 +178,9 @@ export function createSubagentExtension(deps: SubagentExtensionDeps): Extension 
             : `${args.task}\n\nSymbol under review: ${symbol}.`;
         // Names the parent actually has; the stored filter only uses names,
         // so unknown or uninstalled names are harmless.
-        const installed = new Set((await api.agent(context)).callable.map((tool) => tool.name));
+        const parent = await api.agent(context);
+        const installed = new Set(parent.callable.map((tool) => tool.name));
+        const childModel = deps.model ?? DEFAULT_SUBAGENT_MODEL;
         const removed = deps.excludedTools
           .filter((name) => installed.has(name))
           .map((name) => ({ name }) as ToolRegistration);
@@ -198,7 +201,8 @@ export function createSubagentExtension(deps: SubagentExtensionDeps): Extension 
             tx,
             created.id,
             {
-              model: { ...(deps.model ?? DEFAULT_SUBAGENT_MODEL) },
+              model: { ...childModel },
+              compaction: helperCompaction(childModel, parent.compaction),
               thinkingLevel: deps.thinkingLevel ?? "xhigh",
               extensions: { remove: [extension] },
               tools: { remove: removed },

@@ -21,6 +21,7 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import type { AgentStatus, ChatMessage, CycleKind, StatusResponse, ToolCallSummary } from "@rh/shared";
 import type { AgentControl, Clock, Config, EventBus, Logger, ModelSpec } from "../ports.ts";
 import { codexProvider } from "./codex-models.ts";
+import { HARNESS_COMPACTION } from "./compaction-policy.ts";
 import { nativeCompactionExtension, withCompactionReplay } from "../compaction/index.ts";
 import { HELPER_REPORT_ENTRY_KIND } from "./background-subagents.ts";
 import {
@@ -294,7 +295,7 @@ export class TradingAgent implements AgentControl {
         settings: {
           stream: { timeoutMs: 180_000 },
           retry: { maxRetries: 3 },
-          compaction: { enabled: true, reserveTokens: 16384, backgroundTokens: 32768, keepRecentTokens: 40000 },
+          compaction: HARNESS_COMPACTION,
           toolExecution: "parallel",
         },
         onReport: (error) => {

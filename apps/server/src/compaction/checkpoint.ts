@@ -1,5 +1,7 @@
 export const FALLBACK = "Earlier context was compacted natively by OpenAI Codex; only the retained recent history is available to this model.";
-const PREFIX = "[LONGBOW_CODEX_COMPACTION_V1:";
+const MARKER_NAME = "LONGBOW_CODEX_COMPACTION_V1";
+const PREFIX = `[${MARKER_NAME}:`;
+const MARKER_PATTERN = new RegExp(String.raw`\[${MARKER_NAME}:[^\]]*(?:\]|$)`, "g");
 const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const SUMMARY_SUFFIX = "\n</summary>";
 export const MAX_ITEM_BYTES = 2 * 1024 * 1024;
@@ -41,9 +43,28 @@ function decodeSummary(text: string): CompactionItem | undefined {
   }
 }
 
+/** Even a copied or malformed marker may stand for history the text summarizer cannot read. */
+export function containsCheckpointMarker(value: unknown): boolean {
+  const pending = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (typeof next === "string") {
+      if (next.includes(PREFIX)) return true;
+    } else if (Array.isArray(next)) {
+      for (const item of next) pending.push(item);
+    } else if (isRecord(next)) {
+      for (const [key, item] of Object.entries(next)) {
+        if (key.includes(PREFIX)) return true;
+        pending.push(item);
+      }
+    }
+  }
+  return false;
+}
+
 /** Also strips embedded markers in regular summarizer transcripts and cross-model copies. */
 function scrub(value: unknown): unknown {
-  if (typeof value === "string") return value.replace(/\[LONGBOW_CODEX_COMPACTION_V1:[^\]]*(?:\]|$)/g, FALLBACK);
+  if (typeof value === "string") return value.replace(MARKER_PATTERN, FALLBACK);
   if (Array.isArray(value)) {
     const next = value.map(scrub);
     return next.some((item, index) => item !== value[index]) ? next : value;
