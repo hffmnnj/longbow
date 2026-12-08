@@ -66,6 +66,9 @@ export function createRobinhoodBroker(deps: {
   let refresh: Promise<void> | undefined;
   let lifecycle: Promise<unknown> = Promise.resolve();
   let generation = 0;
+  let identityRevision = 0;
+  let identityChanges = 0;
+  let equitySchemaCurrent = false;
   let retryGeneration = 0;
   let cancelRetry: (() => void) | undefined;
   let retryDelay = 15_000;
@@ -142,6 +145,11 @@ export function createRobinhoodBroker(deps: {
     lifecycle = result.catch(() => {});
     return result;
   }
+  function changeIdentity<T>(operation: () => Promise<T>) {
+    identityRevision++;
+    identityChanges++;
+    return serial(operation).finally(() => { identityChanges--; });
+  }
   async function refreshTokens() {
     const version = generation;
     refresh ??= oauth.refresh().catch((error: unknown) => {
@@ -157,6 +165,7 @@ export function createRobinhoodBroker(deps: {
   }
   async function close() {
     generation++;
+    equitySchemaCurrent = false;
     const previous = client;
     client = undefined;
     accountId = undefined;
@@ -203,18 +212,28 @@ export function createRobinhoodBroker(deps: {
       if (closed) throw new Error("Robinhood connection closed");
       accountId = identifiedConnect.accountId;
       rhsAccountId = identifiedConnect.rhsAccountId;
+      equitySchemaCurrent = true;
       publish({ state: "connected", tools: discovered.map((tool) => tool.name) });
       retryDelay = 15_000;
       let toolUpdate: Promise<void> = Promise.resolve();
       current.onNotification("notifications/tools/list_changed", () => {
+        if (version !== generation) return;
+        identityRevision++;
+        identityChanges++;
+        equitySchemaCurrent = false;
         toolUpdate = toolUpdate.then(async () => {
           const next = await current.listTools();
           if (version !== generation) return;
           await privateWrite(store.directory, "tools.json", next.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
+          if (version !== generation) return;
           accountId = undefined;
           rhsAccountId = undefined;
           setTools(next);
-        }).catch(() => { log.warn("Robinhood tool discovery failed"); });
+          equitySchemaCurrent = true;
+        }).catch(() => {
+          if (version === generation) equitySchemaCurrent = false;
+          log.warn("Robinhood tool discovery failed");
+        }).finally(() => { identityChanges--; });
       });
     } catch (error) {
       await current.close().catch(() => {});
@@ -251,8 +270,10 @@ export function createRobinhoodBroker(deps: {
   function equityConnection() {
     const expectedClient = client;
     const expectedTools = tools;
+    const expectedIdentity = identityRevision;
     function assertCurrent() {
-      if (!expectedClient || expectedClient !== client || expectedTools !== tools || state.state !== "connected") {
+      if (!expectedClient || expectedClient !== client || expectedTools !== tools || state.state !== "connected" ||
+          identityChanges !== 0 || expectedIdentity !== identityRevision || !equitySchemaCurrent) {
         throw new BrokerMappingError("Robinhood connection or tool schema changed.");
       }
     }
@@ -278,6 +299,19 @@ export function createRobinhoodBroker(deps: {
         });
         try { return await scoped("place_equity_order", args); }
         finally { release(); }
+      },
+      async cancel(args: { account_number: string; order_id: string }, verify: () => Promise<void>, check: () => void) {
+        const recheck = () => {
+          assertCurrent();
+          if (!deps.config.LIVE_TRADING) throw new BrokerMappingError(liveTradingLockedMessage("cancel_equity_order"));
+        };
+        const outcome = await executionDispatch.cancel(args, async () => {
+          recheck();
+          await verify();
+        }, () => { recheck(); check(); }, () => scoped("cancel_equity_order", args));
+        // A valid non-error MCP data envelope acknowledges the tool call,
+        // not a terminal order. All errors after dispatch remain uncertain.
+        return "result" in outcome ? "requested" as const : outcome.sent ? "unconfirmed" as const : "not_sent" as const;
       },
     };
   }
@@ -319,12 +353,12 @@ export function createRobinhoodBroker(deps: {
   const broker: RobinhoodBroker = {
     status: () => ({ ...state, tools: [...state.tools] }),
     beginConnect: () => serial(() => oauth.beginConnect()),
-    completeConnect: (params) => { cancelReconnect(); return serial(async () => {
+    completeConnect: (params) => { cancelReconnect(); return changeIdentity(async () => {
       cancelReconnect();
       await oauth.completeConnect(params);
       await connect();
     }); },
-    disconnect: () => { cancelReconnect(); return serial(async () => {
+    disconnect: () => { cancelReconnect(); return changeIdentity(async () => {
       cancelReconnect();
       await close();
       await oauth.clear();
@@ -375,7 +409,13 @@ export function createRobinhoodBroker(deps: {
         await mappedCall("cancel_crypto_order", { rhs_account_number: rhsAccountId, order_id: id });
         return;
       }
-      await mappedCall("cancel_equity_order", { account_number: accountId, order_id: id });
+      const args = { account_number: accountId!, order_id: id };
+      const expectedClient = client, expectedIdentity = identityRevision;
+      const outcome = await executionDispatch.cancel(args, async () => {}, () => {
+        if (!deps.config.LIVE_TRADING || !equitySchemaCurrent || identityChanges !== 0 || identityRevision !== expectedIdentity ||
+            expectedClient !== client || accountId !== args.account_number) throw new BrokerMappingError("Cannot verify the cancellation account.");
+      }, () => mappedCall("cancel_equity_order", args));
+      if ("error" in outcome) throw outcome.error;
     },
     async orderState(id, symbol) {
       await identifyAccount();

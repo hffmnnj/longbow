@@ -188,7 +188,9 @@ function checkFractionalMarketability(verdict: RiskVerdict, intent: OrderIntent,
   return { ...verdict, approved: verdict.approved && ok, checks: [...verdict.checks, { rule: "fractional_marketable", ok, detail }] };
 }
 
-export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: string): Promise<OrderRecord>; recover(): Promise<void>; tick(): Promise<void>; sync(): Promise<void> } {
+export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<OrderGate, "cancelTriggeredBuy">> & {
+  cancel(id: string): Promise<OrderRecord>; recover(): Promise<void>; tick(): Promise<void>; sync(): Promise<void>;
+} {
   const { store, broker, calendar, clock, bus, log, market: marketData } = deps;
   const liveTradingLocked = deps.managedEquityReadOnly !== undefined && deps.afterHoursEquities === undefined;
   let tail: Promise<unknown> = Promise.resolve();
@@ -202,12 +204,16 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
   const managedAdapter = deps.afterHoursEquities ?? deps.managedEquityReadOnly;
   const managed = createManagedEquity({
     ...deps, ...(managedAdapter ? { adapter: managedAdapter } : {}), allowEffects: deps.afterHoursEquities !== undefined,
+    connected: () => broker.status().state === "connected",
     async entryInputs(symbol, symbols) {
       const result = await fetchMarketInputs(marketData, symbol);
       await deps.sectors?.resolve([symbol, ...symbols.filter((s) => !isCryptoSymbol(s))]);
       return { ...result, sectorOf: (ticker: string) => deps.sectors?.get(ticker) };
     },
   });
+  // A durable managed claim must never fall through to unpinned reads or
+  // cancellation even if the display verdict no longer has its route marker.
+  const isScopedEquity = (order: OrderRecord) => managed.managed(order) || isAfterHoursOrder(order);
   function scopedEquityConflict(symbol: string): boolean {
     // The effect lock is not a release of working or uncertain broker orders.
     // A local held stop needs this exclusion even when it sends nothing itself.
@@ -1040,6 +1046,10 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
   }
 
   return { submit, approve, reject, halts,
+    cancelTriggeredBuy: (id, confirmationId) => {
+      const confirmedAt = clock.now();
+      return enqueue(() => managed.cancelTriggeredBuy(id, confirmationId, confirmedAt));
+    },
     reconcileEquity: (id, brokerOrderId) => enqueue(() => {
       const order = store.getOrder(id);
       return order && afterHours.standalone(order) ? afterHours.reconcile(id, brokerOrderId) : managed.reconcile(id, brokerOrderId);
@@ -1047,7 +1057,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
     recover: () => enqueue(async () => { managed.recover(); afterHours.recover(); }),
     cancel: (id) => enqueue(async () => {
       const order = store.getOrder(id);
-      if (order && isAfterHoursOrder(order)) {
+      if (order && isScopedEquity(order)) {
         throw new Error("Cancel this 24 Hour Market order in Robinhood. Longbow will reconcile the broker result.");
       }
       if (order?.intent.longOption) {
@@ -1068,7 +1078,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
       await managed.sync(true);
       await afterHours.sync();
       if (supportsTrading(broker)) {
-        const stopDeps = { ...deps, broker, syncOrder: (o: OrderRecord) => !isAfterHoursOrder(o) };
+        const stopDeps = { ...deps, broker, syncOrder: (o: OrderRecord) => !isScopedEquity(o) };
         if (liveTradingLocked) await syncOrders(stopDeps);
         else await watchStops(stopDeps);
       }
@@ -1077,7 +1087,7 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & { cancel(id: s
       await syncLongOptions();
       await managed.sync(false);
       await afterHours.sync();
-      if (supportsTrading(broker)) await syncOrders({ ...deps, broker, syncOrder: (o) => !isAfterHoursOrder(o) });
+      if (supportsTrading(broker)) await syncOrders({ ...deps, broker, syncOrder: (o) => !isScopedEquity(o) });
     }),
   };
 }

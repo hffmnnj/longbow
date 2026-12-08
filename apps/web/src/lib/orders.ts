@@ -295,6 +295,13 @@ export function extendedProtectionOf(o: OrderRecord): ExtendedProtection | undef
   return p as ExtendedProtection;
 }
 
+/** A triggered sale cannot prevent a still-working parent buy from filling. */
+export function hasTriggeredWorkingBuy(o: OrderRecord): boolean {
+  return o.intent.side === "buy" &&
+    (o.status === "submitted" || o.status === "partially_filled") &&
+    extendedProtectionOf(o)?.state === "triggered";
+}
+
 /** Display label for every local-protection state. */
 export const EXTENDED_PROTECTION_LABEL: Record<ExtendedProtectionState, string> = {
   awaiting_fill: "Waiting for confirmed fill",
@@ -323,18 +330,14 @@ export function isExtendedProtectionStale(p: ExtendedProtection, nowMs: number =
 }
 
 /**
- * True when protection reads monitoring/triggered but the parent managed
- * order carries an error while shares remain: protection is unavailable
- * (for example a risk denial preserved the trigger latch), so the state
- * must never read as confirmed active monitoring.
+ * A parent warning requires attention even with no confirmed shares or
+ * after a terminal status; it does not necessarily mean monitoring paused.
  */
 export function extendedProtectionUnavailable(
   p: ExtendedProtection,
   parentError?: string | null,
 ): boolean {
   return (
-    (p.state === "monitoring" || p.state === "triggered") &&
-    p.remainingShares > 0 &&
     parentError != null &&
     parentError.trim().length > 0
   );
@@ -343,8 +346,8 @@ export function extendedProtectionUnavailable(
 /**
  * Heading label: monitoring with no recent confirmed check reads as
  * unconfirmed, never as active monitoring. A monitoring/triggered state
- * whose parent order has an error (with shares remaining) is paused and
- * unconfirmed, never confirmed active monitoring.
+ * whose parent order has a warning needs attention, never confirmed active
+ * monitoring. The warning alone does not prove monitoring has stopped.
  */
 export function extendedProtectionDisplayLabel(
   p: ExtendedProtection,
@@ -353,7 +356,7 @@ export function extendedProtectionDisplayLabel(
   parentError?: string | null,
 ): string {
   if (pendingApproval) return "Proposed local protection";
-  if (extendedProtectionUnavailable(p, parentError)) return "Protection unconfirmed; monitoring paused";
+  if (extendedProtectionUnavailable(p, parentError)) return "Protection status needs attention";
   if (p.state === "monitoring" && isExtendedProtectionStale(p, nowMs)) return "Monitoring status unconfirmed";
   return EXTENDED_PROTECTION_LABEL[p.state];
 }
@@ -369,7 +372,7 @@ export function extendedProtectionDisplayGuidance(
     return "Not active until a fill is confirmed. Local protection is best effort only, not a guaranteed or broker-native stop.";
   }
   if (extendedProtectionUnavailable(p, parentError)) {
-    return `Protection is paused and unconfirmed: ${parentError!.trim()}. Treat monitoring as unconfirmed, not protection, and check the position in Robinhood.`;
+    return `Longbow reports: ${parentError!.trim()} Do not rely on local monitoring as guaranteed protection; check the position in Robinhood.`;
   }
   if (p.state === "monitoring" && isExtendedProtectionStale(p, nowMs)) {
     return "Longbow has not confirmed a recent local check; treat monitoring as unconfirmed, not protection, and check the position in Robinhood.";
@@ -388,7 +391,7 @@ export function extendedProtectionGuidance(state: ExtendedProtectionState): stri
     case "monitoring":
       return "Longbow watches locally; this is best effort only, not a guaranteed or broker-native stop.";
     case "triggered":
-      return "Longbow triggered a sale; the sale itself is not confirmed.";
+      return "The protection trigger was reached; a sale may not have been sent or confirmed.";
     case "unconfirmed":
       return "Longbow could not confirm protection. Check the position in Robinhood.";
     case "complete":

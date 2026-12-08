@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Tool } from "@earendil-works/pi-mcp";
 import type { AccountSnapshot, OrderIntent, OrderRecord, Quote } from "@rh/shared";
 import { isCryptoSymbol } from "@rh/shared";
-import type { Clock } from "../ports.ts";
+import { BUY_CANCEL_CONFIRMATION_ID, type Clock } from "../ports.ts";
 import type { EquityExecutionWindow } from "../risk/calendar.ts";
 import { BrokerMappingError, fetchSnapshot, numeric, orderMapping, orderRef, parseOrder, record, tradingAccount, validateReview, type ReadCall } from "./mapping.ts";
 import { eligibilityOf, object, price, quoteOf, timestamp, uniqueRow } from "./overnight-equities.ts";
@@ -26,12 +27,18 @@ export interface AfterHoursEquityAdapter {
   }>;
   state(order: OrderRecord, accountPin: string, route?: "all_day_hours" | "regular_hours",
     adoption?: { from: number; until: number }): Promise<ReturnType<typeof parseOrder>>;
+  /** Private effect for a single durable, explicitly owner-confirmed BUY remainder. */
+  cancelTriggeredBuy?(order: OrderRecord, accountPin: string, route: "all_day_hours" | "regular_hours",
+    check: () => void): Promise<EquityCancelOutcome | "unavailable">;
 }
 
+type EquityCancelOutcome = "requested" | "unconfirmed" | "not_sent";
+type CancelArgs = { account_number: string; order_id: string };
 type Connection = {
   tools: Tool[];
   read: ReadCall;
   place(args: Record<string, unknown>, check: () => void): Promise<Record<string, unknown>>;
+  cancel?(args: CancelArgs, verify: () => Promise<void>, check: () => void): Promise<EquityCancelOutcome>;
 };
 
 const accountPinOf = (accountId: string) => createHash("sha256").update(`after-hours-equity:${accountId}`).digest("hex");
@@ -39,16 +46,46 @@ const accountPinOf = (accountId: string) => createHash("sha256").update(`after-h
 /** The last effect boundary, after transport OAuth token retrieval. */
 export function createEquityPlacementDispatch(network: (input: string | URL, init?: RequestInit) => Promise<Response>) {
   const guards = new Map<unknown, { check: (args: Record<string, unknown>) => void; used: boolean }>();
+  const cancellation = new AsyncLocalStorage<{
+    args: CancelArgs; verify: () => Promise<void>; check: () => void; used: boolean; sent: boolean; closed: boolean;
+  }>();
   return {
     arm(ref: string, guard: (args: Record<string, unknown>) => void) {
       if (!ref || guards.has(ref)) throw new BrokerMappingError("Invalid reviewed equity placement reference.");
       guards.set(ref, { check: guard, used: false });
       return () => guards.delete(ref);
     },
+    async cancel<T>(args: CancelArgs, verify: () => Promise<void>, check: () => void, send: () => Promise<T>) {
+      const guard = { args: { ...args }, verify, check, used: false, sent: false, closed: false };
+      try {
+        const result = await cancellation.run(guard, send);
+        if (!guard.sent) throw new BrokerMappingError("No guarded cancel request was sent.");
+        return { sent: true as const, result };
+      } catch (error) {
+        return { sent: guard.sent, error };
+      } finally {
+        guard.closed = true;
+      }
+    },
     async fetch(input: string | URL, init?: RequestInit): Promise<Response> {
       if (init?.method === "POST" && typeof init.body === "string") {
         const message = JSON.parse(init.body) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
         const args = message.params?.arguments;
+        if (message.method === "tools/call" && message.params?.name === "cancel_equity_order") {
+          const guard = cancellation.getStore();
+          if (!args || !guard || guard.closed || guard.used || Object.keys(args).length !== 2 ||
+              args.account_number !== guard.args.account_number || args.order_id !== guard.args.order_id) {
+            throw new BrokerMappingError("No live binding for this equity cancellation.");
+          }
+          // Spend the transport authorization before any await. An auth
+          // replay or timed-out preflight cannot issue a second HTTP write.
+          guard.used = true;
+          await guard.verify();
+          if (guard.closed || init.signal?.aborted) throw new BrokerMappingError("Equity cancellation is no longer active.");
+          guard.check();
+          guard.sent = true;
+          return network(input, { ...init, redirect: "error" });
+        }
         if (message.method === "tools/call" && message.params?.name === "place_equity_order" && args &&
             (args.market_hours === "all_day_hours" || typeof args.ref_id === "string" && args.ref_id.startsWith("lb-managed-") || guards.has(args.ref_id))) {
           const guard = guards.get(args.ref_id);
@@ -104,9 +141,10 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
         throw new BrokerMappingError("The supplied order cannot be tied to this placement window.");
       }
     }
-    if (row.symbol !== order.intent.symbol || row.side !== order.intent.side || row.type !== "limit" ||
+    if (row.account_number != null && row.account_number !== accountId ||
+        row.symbol !== order.intent.symbol || row.side !== order.intent.side || row.type !== "limit" ||
         row.market_hours !== route || row.time_in_force !== "gfd" || row.stop_price != null ||
-        Number(row.quantity) !== order.intent.quantity || Number(row.price) !== order.intent.limitPrice) {
+        numeric(row, "quantity") !== order.intent.quantity || numeric(row, "price") !== order.intent.limitPrice) {
       throw new BrokerMappingError("Robinhood returned an order that does not match the reviewed ticket.");
     }
     const patch = parseOrder(row.state === "partially_filled_rest_cancelled" ? { ...row, state: "cancelled" } : row);
@@ -237,6 +275,38 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
       const connection = connect();
       const { accountId } = await account(connection, accountPin);
       return state(connection, order, accountId, route, adoption);
+    },
+    async cancelTriggeredBuy(order, accountPin, route, check) {
+      const id = order.brokerOrderId;
+      if (!id || !BUY_CANCEL_CONFIRMATION_ID.test(id) || route !== "all_day_hours" || order.intent.side !== "buy" ||
+          !isWholeDayLimit(order.intent) || order.extendedProtection?.state !== "triggered" ||
+          !["submitted", "partially_filled"].includes(order.status)) return "not_sent";
+      const connection = connect();
+      const tools = connection.tools.filter((tool) => tool.name === "cancel_equity_order");
+      const schema = tools[0]?.inputSchema;
+      const fields = object(schema?.properties);
+      if (!connection.cancel || tools.length !== 1 || schema?.type !== "object" ||
+          object(fields?.account_number)?.type !== "string" || object(fields?.order_id)?.type !== "string") {
+        return "unavailable";
+      }
+      let accountId: string;
+      try { ({ accountId } = await account(connection, accountPin)); }
+      catch { return "not_sent"; }
+      return connection.cancel({ account_number: accountId, order_id: id }, async () => {
+        const began = clock.now();
+        const pinned = await account(connection, accountPin);
+        if (pinned.accountId !== accountId) throw new BrokerMappingError("The account changed before cancellation.");
+        const result = await state(connection, order, accountId, route);
+        if (!["submitted", "partially_filled"].includes(result.status) ||
+            (result.filledQuantity ?? order.intent.quantity) >= order.intent.quantity) {
+          throw new BrokerMappingError("The exact buy no longer has a verified working remainder.");
+        }
+        const current = await account(connection, accountPin);
+        const now = clock.now();
+        if (current.accountId !== accountId || now < began || now - began > AFTER_HOURS_FRESH_MS) {
+          throw new BrokerMappingError("The cancellation evidence is stale or the account changed.");
+        }
+      }, check);
     },
   };
 }

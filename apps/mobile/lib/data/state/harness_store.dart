@@ -715,6 +715,26 @@ class HarnessStore extends Notifier<HarnessState> {
     }
   }
 
+  Future<CancelTriggeredBuyResult> cancelTriggeredBuy(String id, String confirmationId) async {
+    final api = _api;
+    if (api == null) throw const ApiError(0, 'Not connected');
+    final key = 'cancel-triggered-buy:$id';
+    if (state.busy[key] ?? false) throw const ApiError(0, 'Cancellation is already being requested');
+    final baseline = state.feed.orders.where((order) => order.id == id).firstOrNull;
+    _update(state.copyWith(busy: {...state.busy, key: true}));
+    try {
+      final result = await api.cancelTriggeredBuy(id, confirmationId);
+      if (result.order.id != id) throw const ApiError(200, 'Unrecognized cancellation response; check Robinhood before trying again');
+      final current = state.feed.orders.where((order) => order.id == id).firstOrNull;
+      if (current == null || identical(current, baseline) || current.updatedAt < result.order.updatedAt) {
+        _update(state.copyWith(feed: state.feed.copyWith(orders: upsertOrder(state.feed.orders, result.order))));
+      }
+      return result;
+    } finally {
+      _update(state.copyWith(busy: {...state.busy, key: false}));
+    }
+  }
+
   Future<void> reject(String id, [String? reason]) async {
     await _run('order:$id', (api) => api.reject(id, reason?.trim()),
         'Could not reject the order');

@@ -15,6 +15,13 @@ available sessions after disclosure that overnight buys require best-effort loca
 persist protection before sending an entry, handle partial fills and recovery, and report
 outages, stale quotes, handoff gaps and non-fills honestly. A synthetic stop cannot guarantee
 execution and is not a broker-native overnight stop. Pending approvals have a correct session-aware expiry.
+When protection triggers on a still-working managed buy, request the owner's confirmation
+for that specific order before any cancellation; stop its remaining entry only through a
+durably recorded cancellation of the exact verified, account-pinned parent.
+A cancel acknowledgement is not a terminal order or proof that no further fills occurred:
+reconcile partial and late fills, quarantine ambiguous effects, and never blindly repeat a
+possibly sent cancellation. Keep existing stops untouched and disclose the remaining gap
+on both clients. All controls and account identity must be valid at the broker effect.
 Web and Android must describe session availability and its restrictions consistently;
 regular-session clocks, historical simulations, options and crypto keep their semantics.
 Verify boundary, holiday, freshness, approval, stop and race cases without test orders;

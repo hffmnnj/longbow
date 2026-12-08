@@ -81,6 +81,25 @@ Map<String, dynamic> _orderJson(String id) => {
     };
 
 void main() {
+  test('cancelTriggeredBuy sends the confirmed UUID once and preserves uncertainty', () async {
+    final requests = <http.Request>[];
+    final api = HttpHarnessApi(
+      Uri.parse('https://longbow.example.ts.net:8443'),
+      MockClient((request) async {
+        requests.add(request);
+        return http.Response(jsonEncode({'order': _orderJson('buy-1'), 'outcome': 'unconfirmed'}), 200);
+      }),
+    );
+    const confirmation = '10000000-0000-4000-8000-000000000001';
+    final result = await api.cancelTriggeredBuy('buy-1', confirmation);
+    expect(result.outcome, 'unconfirmed');
+    expect(result.order.id, 'buy-1');
+    expect(requests, hasLength(1));
+    expect(requests.single.url.path, '/api/orders/buy-1/cancel-triggered-buy');
+    expect(requests.single.headers['x-harness'], '1');
+    expect(jsonDecode(requests.single.body), {'confirmed': true, 'confirmationId': confirmation});
+  });
+
   test('GET sends accept without CSRF; POST adds the CSRF header', () async {
     http.Request? seenGet;
     http.Request? seenPost;

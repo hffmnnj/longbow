@@ -133,6 +133,8 @@ export function startNotifier(deps: NotifierDeps): () => void {
   const degradedProtectionByOrder = new Map<string, string>();
   /** Degradation episode count per protected order, so a redegradation gets a fresh push tag. */
   const protectionEpisodeByOrder = new Map<string, number>();
+  /** A triggered working buy needs its own per-order owner decision, even before its first fill. */
+  const seenTriggeredBuys = new Set<string>();
   /** Simulation runs already notified, per run id. */
   const seenSims = new Set<string>();
   /** Last push time per tag, for the debounce. */
@@ -167,6 +169,19 @@ export function startNotifier(deps: NotifierDeps): () => void {
   }
 
   function onOrder(order: OrderRecord): void {
+    const triggeredWorkingBuy = order.intent.side === "buy" && order.intent.longOption === undefined &&
+      !isCryptoSymbol(order.intent.symbol) && order.brokerOrderId !== undefined &&
+      (order.status === "submitted" || order.status === "partially_filled") &&
+      order.extendedProtection?.state === "triggered";
+    if (triggeredWorkingBuy && !seenTriggeredBuys.has(order.id)) {
+      seenTriggeredBuys.add(order.id);
+      deliver({
+        title: "Triggered buy still working",
+        body: `${order.intent.symbol}: the buy remainder may still fill. Review this order to decide whether to request cancellation. A request is not a confirmed cancellation; local protection is best effort.`,
+        url: `/?order=${order.id}`,
+        tag: `order-${order.id}-triggered-buy`,
+      });
+    }
     const degradation = protectionDegradation(order);
     if (order.extendedProtection !== undefined && degradation === undefined) {
       // A healthy/complete protected snapshot is a recovery: the next
@@ -184,7 +199,7 @@ export function startNotifier(deps: NotifierDeps): () => void {
         const episode = (protectionEpisodeByOrder.get(order.id) ?? 0) + 1;
         protectionEpisodeByOrder.set(order.id, episode);
         deliver({
-          title: "Equity protection degraded",
+          title: "Equity protection needs attention",
           body: `${order.intent.symbol} · ${formatQty(remainingShares)} ${remainingShares === 1 ? "share" : "shares"} remaining. ${degradation.slice(0, 200)} Check the position in Robinhood; do not assume a protective sale will execute — local protection is best-effort, not guaranteed.`,
           url: "/?order=" + order.id,
           tag: "order-" + order.id + "-protection-" + episode,
@@ -196,6 +211,7 @@ export function startNotifier(deps: NotifierDeps): () => void {
       (order.status === "filled" || order.status === "partially_filled" || order.status === "cancelled")
     )
       return;
+    if (triggeredWorkingBuy) return;
     const ticket = order.intent.longOption;
     const ownerPending = order.status === "pending_approval" && order.ownerMessageId !== undefined;
     /** Option tickets await explicit approval even when no owner chat message routed them. */

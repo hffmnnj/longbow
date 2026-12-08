@@ -1,5 +1,6 @@
 import { isCryptoSymbol, type AccountSnapshot, type OrderIntent, type OrderRecord, type RiskCheck, type RiskVerdict, type Settings } from "@rh/shared";
-import type { Clock, EventBus, Logger, ManagedEquityClaim, MarketCalendar, Store } from "../ports.ts";
+import { BUY_CANCEL_CONFIRMATION_ID, TriggeredBuyCancelError, type Clock, type EventBus, type Logger,
+  type ManagedBuyCancelClaim, type ManagedEquityClaim, type MarketCalendar, type Store, type TriggeredBuyCancelResult } from "../ports.ts";
 import { AFTER_HOURS_FRESH_MS, isWholeDayLimit, type AfterHoursEquityAdapter, type EquityExecutionFacts } from "../robinhood/after-hours-equity.ts";
 import { equityExtendedSession, equityProtectionWindow, type EquityExecutionWindow } from "./calendar.ts";
 import { countDayTrades, evaluate, sevenDaysAgo } from "./engine.ts";
@@ -9,6 +10,11 @@ type Protection = NonNullable<OrderRecord["extendedProtection"]>;
 const WORKING = new Set(["triggering", "submitted", "partially_filled"]);
 const TERMINAL_STABILITY_MS = 5 * 60_000;
 const SESSION_RULE = "market_hours_24h";
+const BUY_REMAINDER_WARNING = "The buy remainder may still fill. Longbow does not cancel it automatically; review the original buy in Longbow to request cancellation.";
+const BUY_LEGACY_REMAINDER_WARNING = "The buy remainder may still fill. Longbow cannot verify the original receipt for cancellation; check the original buy in Robinhood.";
+const BUY_TERMINAL_GRACE_WARNING = "Robinhood reports the buy ended, but its final fill quantity is not yet verified. Late fills may still be recorded.";
+const BUY_CANCEL_SENT_WARNING = "A cancellation request was sent to Robinhood. The buy remainder may still fill until the broker confirms it ended.";
+const BUY_CANCEL_UNCERTAIN_WARNING = "Cancellation of the buy remainder is unconfirmed. It may still fill. Do not retry; check the original buy in Robinhood.";
 export const BUY_UNCONFIRMED = "Buy submission unconfirmed: Robinhood may have accepted or filled it; Longbow cannot protect an unverified fill. Do not resubmit. Check Robinhood and reconcile.";
 export const SELL_UNCONFIRMED = "Protective sale unconfirmed: Robinhood may have accepted or filled it. Do not resubmit. Check Robinhood and reconcile.";
 
@@ -23,6 +29,7 @@ interface Deps {
   clock: Clock; calendar: MarketCalendar; store: Store; bus: EventBus; log: Logger;
   adapter?: AfterHoursEquityAdapter;
   allowEffects: boolean;
+  connected(): boolean;
   entryInputs(symbol: string, otherSymbols: string[]): Promise<EntryInputs>;
   entryReview?: (intent: OrderIntent, gate: Settings["systemOne"]["gate"]) => Promise<RiskCheck | undefined>;
 }
@@ -42,6 +49,7 @@ const matchingClaim = (order: OrderRecord, claim: ManagedEquityClaim) => JSON.st
 export function createManagedEquity(deps: Deps) {
   const { store, clock, calendar, adapter, bus } = deps;
   const ledger = store.managedEquity;
+  const cancels = store.managedBuyCancels;
   let startupRecovered = false;
   const pending = new Map<string, { pin: string; window: EquityExecutionWindow; intent: string; protection: string }>();
   const initialWindow = (time: number) => equityExtendedSession(calendar.clock(time));
@@ -59,11 +67,32 @@ export function createManagedEquity(deps: Deps) {
   const PROTECTION_SEND_UNAVAILABLE = "The protective sale could not be reviewed or sent. Confirmed shares may be unprotected. Check the position and orders in Robinhood.";
   const PROTECTION_ORDER_ENDED = "The protective sale ended with confirmed shares remaining. No replacement will be sent in this phase. Check the position and orders in Robinhood.";
 
-  function markProtectionUnavailable(parentId: string, error = PROTECTION_UNAVAILABLE) {
+  const workingBuy = (order: OrderRecord) => order.intent.side === "buy" &&
+    (order.status === "submitted" || order.status === "partially_filled");
+
+  function remainderWarning(parent: OrderRecord, protection: Protection, error?: string, claim = ledger?.get(parent.id)): string | undefined {
+    const base = [BUY_REMAINDER_WARNING, BUY_LEGACY_REMAINDER_WARNING, BUY_TERMINAL_GRACE_WARNING, BUY_CANCEL_SENT_WARNING, BUY_CANCEL_UNCERTAIN_WARNING]
+      .reduce<string | undefined>((text, warning) => text === warning ? undefined : text?.replace(` ${warning}`, ""), error);
+    const latched = protection.state === "triggered" || protection.state === "unconfirmed" && children(parent.id).length > 0;
+    if (!latched || parent.intent.side !== "buy") return base;
+    let warning: string | undefined;
+    if (workingBuy(parent)) {
+      const cancel = cancels?.active(parent.id);
+      if (cancel) warning = cancel.state === "requested" ? BUY_CANCEL_SENT_WARNING : BUY_CANCEL_UNCERTAIN_WARNING;
+      else warning = parent.brokerOrderId && claim?.confirmedBrokerOrderId === parent.brokerOrderId
+        ? BUY_REMAINDER_WARNING : BUY_LEGACY_REMAINDER_WARNING;
+    } else if (claim && unsettledTerminal(parent, claim)) {
+      warning = BUY_TERMINAL_GRACE_WARNING;
+    }
+    return base && warning ? `${base} ${warning}` : warning ?? base;
+  }
+
+  function markProtectionUnavailable(parentId: string, reason = PROTECTION_UNAVAILABLE) {
     const parent = store.getOrder(parentId);
     const protection = parent?.extendedProtection;
-    if (parent && protection && protection.remainingShares > 0 && protection.state !== "complete" && parent.error !== error) {
-      patchOrder(parent, { error });
+    if (parent && protection && protection.state !== "complete") {
+      const error = remainderWarning(parent, protection, reason);
+      if ((protection.remainingShares > 0 || error !== reason) && parent.error !== error) patchOrder(parent, { error });
     }
   }
 
@@ -224,7 +253,8 @@ export function createManagedEquity(deps: Deps) {
       }
       return unconfirmed(order, claim);
     }
-    const next = ledger.apply(order.id, { status: "submitted", brokerOrderId: id, updatedAt: clock.now() });
+    const next = ledger.apply(order.id, { status: "submitted", brokerOrderId: id, updatedAt: clock.now() },
+      undefined, { confirmedBrokerOrderId: id });
     publish(next);
     return next;
   }
@@ -329,7 +359,7 @@ export function createManagedEquity(deps: Deps) {
     const latched = old.state === "triggered" || childRows.length > 0;
     return { ...old, triggerPrice: parentClaim.triggerPrice, limitFloor: parentClaim.limitFloor, remainingShares: Math.max(0, remainingShares),
       state: remainingShares < 0 || uncertain ? "unconfirmed" : done ? "complete"
-        : remainingShares === 0 ? "awaiting_fill" : latched ? "triggered" : "monitoring" };
+        : latched ? "triggered" : remainingShares === 0 ? "awaiting_fill" : "monitoring" };
   }
 
   function children(parentId: string) {
@@ -337,12 +367,12 @@ export function createManagedEquity(deps: Deps) {
   }
 
   function applyState(order: OrderRecord, claim: ManagedEquityClaim, patch: Parameters<Store["updateOrder"]>[1],
-    terminal?: Pick<ManagedEquityClaim, "terminalObservedAt" | "terminalVerifiedAt">) {
+    progress?: Pick<ManagedEquityClaim, "terminalObservedAt" | "terminalVerifiedAt" | "confirmedBrokerOrderId">) {
     if (!ledger) return order;
     const next = { ...order, ...patch };
     const parent = claim.parentId ? store.getOrder(claim.parentId) : next;
     if (!parent?.extendedProtection) return order;
-    const revisedClaim = { ...claim, ...terminal };
+    const revisedClaim = { ...claim, ...progress };
     const parentClaim = claim.parentId ? ledger.get(parent.id) : revisedClaim;
     if (!parentClaim) return order;
     const childRows = children(parent.id).map((row) => row.order.id === order.id ? { claim: revisedClaim, order: next } : row);
@@ -353,9 +383,9 @@ export function createManagedEquity(deps: Deps) {
     const paused = !effectAllowed() && protection.remainingShares > 0 && protection.state !== "unconfirmed";
     const parentPatch = { extendedProtection: paused && protection.state !== "triggered"
       ? { ...protection, state: "unconfirmed" as const } : protection, updatedAt: clock.now(),
-      ...(paused ? { error: PROTECTION_PAUSED } : {}) };
+      error: remainderWarning(parent, protection, paused ? PROTECTION_PAUSED : parent.error, parentClaim) };
     const updated = ledger.apply(order.id, { ...patch, updatedAt: clock.now(), ...(claim.parentId ? {} : parentPatch) },
-      claim.parentId ? { id: parent.id, patch: parentPatch } : undefined, terminal);
+      claim.parentId ? { id: parent.id, patch: parentPatch } : undefined, progress);
     orderChanged(deps, updated);
     if (claim.parentId) publish(store.getOrder(parent.id)!);
     return updated;
@@ -390,7 +420,8 @@ export function createManagedEquity(deps: Deps) {
   function pauseForChildRisk(parent: OrderRecord, protection: Protection, verdict: RiskVerdict) {
     const failures = verdict.checks.filter((check) => !check.ok && check.rule !== SESSION_RULE);
     const reason = failures.map((check) => check.rule).join(", ") || "protection review";
-    const error = `Contingent protection is paused by risk controls (${reason}). Confirmed shares may be unprotected. Check the position and orders in Robinhood.`;
+    const error = remainderWarning(parent, protection,
+      `Contingent protection is paused by risk controls (${reason}). Confirmed shares may be unprotected. Check the position and orders in Robinhood.`);
     // Keep the trigger latched even if the book later recovers. A paused
     // trigger is not a sale in flight, nor authorization to change the floor.
     if (parent.extendedProtection?.state !== "triggered" || parent.error !== error) {
@@ -401,28 +432,41 @@ export function createManagedEquity(deps: Deps) {
   async function watch(parent: OrderRecord, claim: ManagedEquityClaim) {
     const p = parent.extendedProtection;
     const window = protectionWindow(clock.now());
-    if (!p || !parent.brokerOrderId || !p.remainingShares || !adapter) return;
+    if (!p || !parent.brokerOrderId || !adapter || (!p.remainingShares && !workingBuy(parent))) return;
     if (!matchingClaim(parent, claim)) {
-      if (parent.error !== PROTECTION_UNAVAILABLE) patchOrder(parent, { error: PROTECTION_UNAVAILABLE });
+      markProtectionUnavailable(parent.id);
       return;
     }
     const ownChildren = children(parent.id);
     if (ownChildren.some(({ order }) => order.status === "triggering" && !order.brokerOrderId)) return;
     if (!effectAllowed()) {
-      if (parent.error !== PROTECTION_PAUSED) patchOrder(parent, { error: PROTECTION_PAUSED,
-        extendedProtection: { ...p, state: p.state === "triggered" ? "triggered" : "unconfirmed" } });
+      const error = remainderWarning(parent, p, PROTECTION_PAUSED);
+      if ((p.remainingShares > 0 || p.state === "triggered") && parent.error !== error) {
+        patchOrder(parent, { error, extendedProtection: { ...p, state: p.state === "triggered" ? "triggered" : "unconfirmed" } });
+      }
       return;
     }
     if (!window) {
-      if (parent.error !== PROTECTION_UNAVAILABLE) patchOrder(parent, { error: PROTECTION_UNAVAILABLE });
+      markProtectionUnavailable(parent.id);
       return;
     }
     const facts = await adapter.facts(parent.intent.symbol, window, claim.accountPin, "protection", claim.claimedAt - 5_000);
     if (!currentFacts(facts, window, clock.now()) || facts.accountPin !== claim.accountPin || facts.quote.symbol !== parent.intent.symbol) {
-      if (parent.error !== PROTECTION_UNAVAILABLE) patchOrder(parent, { error: PROTECTION_UNAVAILABLE });
+      markProtectionUnavailable(parent.id);
       return;
     }
-    const triggered = p.state === "triggered" || facts.quote.bid <= claim.triggerPrice;
+    const triggered = p.state === "triggered" || ownChildren.length > 0 || facts.quote.bid <= claim.triggerPrice;
+    const observed: Protection = { ...p, state: triggered ? "triggered" : p.remainingShares ? "monitoring" : "awaiting_fill", checkedAt: clock.now() };
+    // A breach invalidates additional exposure even if the entry has not
+    // filled yet. Latch it before a child review or any possible broker effect.
+    if (triggered && p.state !== "triggered") {
+      parent = patchOrder(parent, { extendedProtection: observed, error: remainderWarning(parent, observed, parent.error) });
+    }
+    if (p.remainingShares === 0) {
+      const error = remainderWarning(parent, observed);
+      if (parent.error !== error) patchOrder(parent, { extendedProtection: observed, error });
+      return;
+    }
     const knownWorking = new Set([parent.brokerOrderId, ...ownChildren.filter(({ order }) => WORKING.has(order.status))
       .flatMap(({ order }) => order.brokerOrderId ? [order.brokerOrderId] : [])]);
     const knownChanges = new Set([parent.brokerOrderId, ...ownChildren.map(({ order }) => order.brokerOrderId)]);
@@ -430,14 +474,9 @@ export function createManagedEquity(deps: Deps) {
     if (held.length !== 1 || held[0]!.quantity !== p.remainingShares || !facts.workingEquityIds ||
         !facts.changedEquityIds || facts.changedEquityIds.some((id) => !knownChanges.has(id)) ||
         facts.workingEquityIds.some((id) => !knownWorking.has(id))) {
-      if (parent.error !== PROTECTION_UNAVAILABLE || triggered && p.state !== "triggered") {
-        patchOrder(parent, { error: PROTECTION_UNAVAILABLE, ...(triggered ? {
-          extendedProtection: { ...p, state: "triggered" },
-        } : {}) });
-      }
+      markProtectionUnavailable(parent.id);
       return;
     }
-    const observed: Protection = { ...p, state: triggered ? "triggered" : "monitoring", checkedAt: clock.now() };
     // A claimed child can be rejected_risk only by the deterministic local
     // no-send guard. It did not use up the phase's real placement attempt.
     const relatedWorking = ownChildren.some(({ claim: c, order }) => reserved(order, c));
@@ -448,15 +487,15 @@ export function createManagedEquity(deps: Deps) {
         markProtectionUnavailable(parent.id, PROTECTION_ORDER_ENDED);
         return;
       }
-      patchOrder(parent, { extendedProtection: observed, error: undefined });
+      patchOrder(parent, { extendedProtection: observed, error: remainderWarning(parent, observed) });
       return;
     }
     const intent: OrderIntent = { ...parent.intent, side: "sell", quantity: p.remainingShares, limitPrice: claim.limitFloor };
     const initial = childRisk(intent, parent, claim, window, facts);
     if (!initial.approved) { pauseForChildRisk(parent, observed, initial); return; }
-    // Persist a newly observed breach before review, without clearing a
-    // previous risk warning until the reviewed sale passes the final check.
-    const marked = p.state === "triggered" ? parent : patchOrder(parent, { extendedProtection: observed });
+    // Do not wait for manual cancellation to protect shares already
+    // confirmed and sellable. A later fill is a separate obligation.
+    const marked = parent;
     const child = store.addOrder({ createdAt: clock.now(), updatedAt: clock.now(), status: "pending_approval", intent, verdict: initial });
     const began = clock.now();
     try {
@@ -472,10 +511,11 @@ export function createManagedEquity(deps: Deps) {
       const sale = await dispatch({ order: ready, pin: claim.accountPin, window, facts: finalFacts, parent: marked,
         reviewed, reviewBegan: began, recheck: () => {
           const current = store.getOrder(marked.id);
-          return current?.extendedProtection?.state === "triggered" && childRisk(intent, current, claim, window, finalFacts, child.id).approved;
+          return current?.brokerOrderId === marked.brokerOrderId && current?.extendedProtection?.state === "triggered" &&
+            matchingClaim(current, claim) && childRisk(intent, current, claim, window, finalFacts, child.id).approved;
         } });
       if (sale.status === "rejected_risk") markProtectionUnavailable(marked.id, PROTECTION_SEND_UNAVAILABLE);
-      else if (sale.status === "submitted") patchOrder(marked, { extendedProtection: observed, error: undefined });
+      else if (sale.status === "submitted") patchOrder(marked, { extendedProtection: observed, error: remainderWarning(marked, observed) });
     } catch {
       const current = store.getOrder(child.id);
       const claimed = ledger?.get(child.id);
@@ -485,6 +525,75 @@ export function createManagedEquity(deps: Deps) {
         markProtectionUnavailable(marked.id, PROTECTION_SEND_UNAVAILABLE);
       }
     }
+  }
+
+  async function cancelTriggeredBuy(orderId: string, confirmationId: string, confirmedAt: number): Promise<TriggeredBuyCancelResult> {
+    const conflict = (message: string) => new TriggeredBuyCancelError(409, message);
+    if (!cancels || !ledger) throw new TriggeredBuyCancelError(503, "Durable buy cancellation is unavailable.");
+    if (!BUY_CANCEL_CONFIRMATION_ID.test(orderId) || !BUY_CANCEL_CONFIRMATION_ID.test(confirmationId)) throw conflict("Invalid buy cancellation reference.");
+    confirmationId = confirmationId.toLowerCase();
+    const freshConfirmation = cancels.consume(orderId, confirmationId);
+    const parent = store.getOrder(orderId), entry = ledger.get(orderId);
+    function eligible(order: OrderRecord | undefined, claim: ManagedEquityClaim | undefined): order is OrderRecord {
+      const p = order?.extendedProtection;
+      return !!order && !!claim && claim.parentId === undefined && !claim.standaloneReducing && claim.route === "all_day_hours" &&
+        workingBuy(order) && isWholeDayLimit(order.intent) && order.intent.longOption === undefined && !isCryptoSymbol(order.intent.symbol) &&
+        p?.state === "triggered" && p.triggerPrice === claim.triggerPrice && p.limitFloor === claim.limitFloor &&
+        !!order.brokerOrderId && order.brokerOrderId === claim.confirmedBrokerOrderId && BUY_CANCEL_CONFIRMATION_ID.test(order.brokerOrderId) &&
+        (order.filledQuantity ?? 0) < order.intent.quantity && matchingClaim(order, claim) &&
+        !store.ordersSince(0).some((other) => other.id !== order.id && other.brokerOrderId === order.brokerOrderId);
+    }
+    function attachWarning(order: OrderRecord) {
+      const p = order.extendedProtection;
+      if (!p) return order;
+      const error = remainderWarning(order, p, order.error);
+      return error === order.error ? order : patchOrder(order, { error });
+    }
+    if (!eligible(parent, entry) || !entry) throw conflict("The original triggered buy is not verified and working. Check it in Robinhood.");
+    if (cancels.active(orderId)) return { order: attachWarning(parent), outcome: "already_requested" };
+    if (!freshConfirmation) throw conflict("This confirmation was already used. Review the order and confirm again.");
+    if (!adapter?.cancelTriggeredBuy) throw new TriggeredBuyCancelError(503, "The pinned Robinhood cancellation adapter is unavailable.");
+    if (!effectAllowed()) throw conflict("Trading controls block cancellation; no request was sent.");
+    const fresh = () => clock.now() >= confirmedAt && clock.now() - confirmedAt <= AFTER_HOURS_FRESH_MS;
+    if (!fresh() || !deps.connected()) throw conflict("The confirmation or broker connection is stale; no request was sent.");
+    const settings = guardSettings(store.getSettings());
+    const attempt: ManagedBuyCancelClaim = { orderId, confirmationId, confirmedAt, state: "prepared", brokerOrderId: parent.brokerOrderId!,
+      accountPin: entry.accountPin, route: entry.route, ticket: entry.ticket, payloadDigest: entry.payloadDigest };
+    const claimed = cancels.claim(parent, entry, attempt);
+    if (claimed === "changed") throw conflict("The buy changed before cancellation. Verify the original order and confirm again.");
+    if (claimed === "duplicate") return { order: attachWarning(store.getOrder(orderId) ?? parent), outcome: "already_requested" };
+
+    let outcome: Awaited<ReturnType<NonNullable<AfterHoursEquityAdapter["cancelTriggeredBuy"]>>> = "unconfirmed";
+    try {
+      patchOrder(parent, { error: remainderWarning(parent, parent.extendedProtection!, parent.error, entry) });
+      outcome = await adapter.cancelTriggeredBuy(parent, entry.accountPin, entry.route, () => {
+        const current = store.getOrder(orderId), currentEntry = ledger.get(orderId);
+        const persisted = cancels.active(orderId);
+        if (!effectAllowed() || !deps.connected() || !fresh() || guardSettings(store.getSettings()) !== settings ||
+            !eligible(current, currentEntry) || current.brokerOrderId !== attempt.brokerOrderId ||
+            JSON.stringify(currentEntry) !== JSON.stringify(entry) || !persisted || persisted.state !== "prepared" ||
+            persisted.confirmationId !== confirmationId || persisted.brokerOrderId !== attempt.brokerOrderId ||
+            persisted.accountPin !== attempt.accountPin || persisted.payloadDigest !== attempt.payloadDigest ||
+            persisted.route !== attempt.route || JSON.stringify(persisted.ticket) !== JSON.stringify(attempt.ticket)) {
+          throw conflict("The cancellation binding or trading controls changed before dispatch.");
+        }
+      });
+    } catch {
+      // An unexpected adapter failure does not prove that nothing was sent.
+      deps.log.warn("Managed buy cancellation outcome is uncertain", { orderId });
+    }
+    const result = outcome === "unavailable" ? "not_sent" : outcome;
+    try {
+      cancels.finish(confirmationId, result);
+    } catch {
+      // The durable prepared claim still prevents another cancellation after restart.
+      deps.log.warn("Managed buy cancellation result could not be persisted", { orderId });
+      return { order: store.getOrder(orderId) ?? parent, outcome: "unconfirmed" };
+    }
+    const order = attachWarning(store.getOrder(orderId) ?? parent);
+    if (outcome === "unavailable") throw new TriggeredBuyCancelError(503, "The pinned Robinhood cancellation adapter is unavailable.");
+    if (outcome === "not_sent") throw conflict("No cancellation was sent. Verify the original working buy and confirm again.");
+    return { order, outcome };
   }
 
   return {
@@ -502,6 +611,7 @@ export function createManagedEquity(deps: Deps) {
       return claim !== undefined && !claim.standaloneReducing || order.extendedProtection !== undefined;
     },
     conflict, reservedCash, possibleDays,
+    cancelTriggeredBuy,
     riskCommitments: () => active().filter(({ claim, order }) => !claim.parentId && reserved(order, claim))
       .map(({ order }) => ({ ...order.intent, quantity: Math.max(0, order.intent.quantity - (order.filledQuantity ?? 0)) })),
     async reconcile(orderId: string, brokerOrderId: string) {
@@ -515,7 +625,7 @@ export function createManagedEquity(deps: Deps) {
         { from: claim.claimedAt - 5_000, until: Math.min(clock.now(), claim.claimedAt + 120_000) });
       return applyState(order, claim, { ...state, brokerOrderId, error: undefined,
         review: "Owner attested to the exact Robinhood order ID; the pinned broker account and ticket were verified." },
-      WORKING.has(state.status) ? undefined : { terminalObservedAt: clock.now() });
+      { confirmedBrokerOrderId: brokerOrderId, ...(WORKING.has(state.status) ? {} : { terminalObservedAt: clock.now() }) });
     },
     recover() {
       if (startupRecovered) return;
@@ -523,10 +633,18 @@ export function createManagedEquity(deps: Deps) {
       for (const { order, claim } of active()) {
         if (order.status === "triggering" && !order.brokerOrderId) {
           if (unconfirmed(order, claim) === order) publish(order);
-        } else if (!claim.parentId && order.error && order.extendedProtection &&
-          order.extendedProtection.state !== "complete" && order.extendedProtection.remainingShares > 0) {
+        } else if (!claim.parentId && order.extendedProtection?.state === "awaiting_fill" &&
+            reserved(order, claim) && children(order.id).length > 0) {
+          // Older versions dropped the latch when a child covered all
+          // confirmed shares before the parent finished. The child proves it.
+          const protection: Protection = { ...order.extendedProtection, state: "triggered" };
+          patchOrder(order, { extendedProtection: protection, error: remainderWarning(order, protection, order.error, claim) });
+        } else if (!claim.parentId && order.extendedProtection && order.extendedProtection.state !== "complete" &&
+          (order.extendedProtection.remainingShares > 0 || order.extendedProtection.state === "triggered" && reserved(order, claim))) {
           // A notifier fresh from startup has not seen this persisted warning.
-          publish(order);
+          const error = remainderWarning(order, order.extendedProtection, order.error, claim);
+          if (error !== order.error) patchOrder(order, { error });
+          else if (error) publish(order);
         }
       }
     },
@@ -538,10 +656,13 @@ export function createManagedEquity(deps: Deps) {
         if (!reserved(order, claim)) continue;
         if (!order.brokerOrderId) {
           if (order.status === "triggering") unconfirmed(order, claim);
+          else failedParents.add(claim.parentId ?? order.id);
           continue;
         }
         try {
-          if (!matchingClaim(order, claim)) throw new Error("Managed equity record does not match its reviewed ticket");
+          if (!matchingClaim(order, claim) || (claim.confirmedBrokerOrderId !== undefined && order.brokerOrderId !== claim.confirmedBrokerOrderId)) {
+            throw new Error("Managed equity record does not match its reviewed ticket or confirmed broker receipt");
+          }
           const state = await adapter.state(order, claim.accountPin, claim.route);
           const changed = state.status !== order.status || state.filledQuantity !== order.filledQuantity || state.averageFillPrice !== order.averageFillPrice;
           if (unsettledTerminal(order, claim) && WORKING.has(state.status)) throw new Error("A terminal broker order regressed to working");
@@ -559,9 +680,9 @@ export function createManagedEquity(deps: Deps) {
       for (const parentId of failedParents) markProtectionUnavailable(parentId);
       for (const { claim } of rows) {
         if (claim.parentId || failedParents.has(claim.orderId)) continue;
-        const parent = store.getOrder(claim.orderId);
-        if (!parent) continue;
-        try { await watch(parent, claim); }
+        const parent = store.getOrder(claim.orderId), currentClaim = ledger.get(claim.orderId);
+        if (!parent || !currentClaim) continue;
+        try { await watch(parent, currentClaim); }
         catch {
           markProtectionUnavailable(parent.id);
           deps.log.warn("Contingent equity protection unavailable; the last observation may be stale", { orderId: parent.id });

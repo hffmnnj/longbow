@@ -10,7 +10,7 @@ import {
   type Report,
   type ReportKind,
 } from "@rh/shared";
-import type { Clock, ManagedEquityClaim, OptionApprovalReceipt, Store } from "../ports.ts";
+import type { Clock, ManagedBuyCancelClaim, ManagedEquityClaim, OptionApprovalReceipt, Store } from "../ports.ts";
 import { summarizeReport } from "../reports/ids.ts";
 
 /**
@@ -69,6 +69,14 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
       ref_id TEXT NOT NULL UNIQUE,
       body TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS managed_buy_cancel_attempts (
+      confirmation_id TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('prepared', 'requested', 'unconfirmed', 'not_sent')),
+      body TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS managed_buy_cancel_one_send
+      ON managed_buy_cancel_attempts(order_id) WHERE state <> 'not_sent';
     CREATE TABLE IF NOT EXISTS owner_messages (
       id TEXT PRIMARY KEY,
       at INTEGER NOT NULL,
@@ -294,7 +302,7 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
           return claimed;
         });
       },
-      apply(orderId, patch, parent, terminal) {
+      apply(orderId, patch, parent, progress) {
         function replace(id: string, changes: typeof patch) {
           const row = db.prepare(selectOrder).get(id);
           if (!row) throw new Error("Managed equity order is missing");
@@ -304,17 +312,53 @@ export function openStore(path: string, _clock: Clock, { reuseReplayReads = fals
           return updated;
         }
         return transaction(() => {
+          if (progress?.confirmedBrokerOrderId !== undefined && (patch.brokerOrderId !== progress.confirmedBrokerOrderId ||
+              db.prepare("SELECT 1 FROM managed_equity_claims WHERE order_id = ? AND json_extract(body, '$.confirmedBrokerOrderId') <> ?")
+                .get(orderId, progress.confirmedBrokerOrderId))) throw new Error("Managed broker receipt does not match");
           if (patch.brokerOrderId !== undefined &&
               db.prepare("SELECT id FROM orders WHERE id <> ? AND json_extract(body, '$.brokerOrderId') = ?")
                 .get(orderId, patch.brokerOrderId)) throw new Error("Broker order reference is already attributed");
           const order = replace(orderId, patch);
           if (parent) replace(parent.id, parent.patch);
-          if (terminal !== undefined) {
+          if (progress !== undefined) {
             db.prepare("UPDATE managed_equity_claims SET body = json_patch(body, ?) WHERE order_id = ?")
-              .run(JSON.stringify(terminal), orderId);
+              .run(JSON.stringify(progress), orderId);
           }
           return order;
         });
+      },
+    },
+    managedBuyCancels: {
+      active(orderId) {
+        const row = db.prepare("SELECT body, state FROM managed_buy_cancel_attempts WHERE order_id = ? AND state <> 'not_sent'").get(orderId);
+        return row ? { ...JSON.parse(row.body as string) as ManagedBuyCancelClaim, state: row.state as ManagedBuyCancelClaim["state"] } : undefined;
+      },
+      consume(orderId, confirmationId) {
+        // Consume even a refusal so repeating an old HTTP confirmation
+        // cannot authorize a new attempt after the controls change.
+        return db.prepare("INSERT INTO managed_buy_cancel_attempts VALUES (?, ?, 'not_sent', '{}') ON CONFLICT(confirmation_id) DO NOTHING")
+          .run(confirmationId, orderId).changes === 1;
+      },
+      claim(order, entry, cancel) {
+        return transaction(() => {
+          const saved = db.prepare(selectOrder).get(order.id);
+          const claim = db.prepare("SELECT body FROM managed_equity_claims WHERE order_id = ?").get(order.id);
+          if (order.id !== entry.orderId || order.id !== cancel.orderId || saved?.body !== JSON.stringify(order) ||
+              claim?.body !== JSON.stringify(entry) || order.brokerOrderId !== cancel.brokerOrderId ||
+              entry.confirmedBrokerOrderId !== cancel.brokerOrderId || entry.accountPin !== cancel.accountPin ||
+              entry.payloadDigest !== cancel.payloadDigest || entry.route !== cancel.route ||
+              JSON.stringify(entry.ticket) !== JSON.stringify(cancel.ticket)) return "changed";
+          if (db.prepare("SELECT 1 FROM managed_buy_cancel_attempts WHERE order_id = ? AND state <> 'not_sent'").get(order.id)) return "duplicate";
+          const { state, ...body } = cancel;
+          if (state !== "prepared") throw new Error("Invalid initial cancellation state");
+          if (db.prepare("UPDATE managed_buy_cancel_attempts SET state = ?, body = ? WHERE confirmation_id = ? AND order_id = ? AND state = 'not_sent' AND body = '{}'")
+            .run(state, JSON.stringify(body), cancel.confirmationId, order.id).changes !== 1) throw new Error("Cancellation confirmation missing");
+          return "claimed";
+        });
+      },
+      finish(confirmationId, state) {
+        if (db.prepare("UPDATE managed_buy_cancel_attempts SET state = ? WHERE confirmation_id = ? AND state = 'prepared'")
+          .run(state, confirmationId).changes !== 1) throw new Error("Managed buy cancellation claim changed");
       },
     },
 

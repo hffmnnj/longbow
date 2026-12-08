@@ -7,6 +7,7 @@ import { createAfterHoursEquityAdapter, createEquityPlacementDispatch } from "./
 
 const now = Date.parse("2026-12-07T02:30:00Z");
 const session = equityExtendedSession(createNyseCalendar().clock(now))!;
+const cancelId = "11111111-1111-4111-8111-111111111111";
 const ticket: OrderRecord = {
   id: "locally-generated-order-reference", createdAt: now, updatedAt: now, status: "pending_approval",
   intent: {
@@ -30,6 +31,8 @@ function fixture() {
   let heldBidAt = "2026-12-07T02:29:58Z";
   let differentHolding = false;
   let review: Record<string, unknown> = { customer_approval_required: false, order_checks: [] };
+  let beforeCancelVerification = () => {};
+  let afterOrderRead = () => {};
   let brokerOrder: Record<string, unknown> = {
     id: "real-order-id-in-fixture", state: "partially_filled_rest_cancelled", symbol: "SPY", side: "sell", type: "limit",
     market_hours: "all_day_hours", time_in_force: "gfd", price: "501.25", quantity: "2.000000",
@@ -41,7 +44,11 @@ function fixture() {
     inputSchema: { type: "object", properties: Object.fromEntries(fields.map((key) => [key, { type: "string" }])),
       required: keys, additionalProperties: false },
   });
-  const tools = [tool("review_equity_order", keys), tool("place_equity_order", [...keys, "ref_id"])];
+  const tools = [tool("review_equity_order", keys), tool("place_equity_order", [...keys, "ref_id"]), {
+    name: "cancel_equity_order", inputSchema: { type: "object", properties: {
+      account_number: { type: "string" }, order_id: { type: "string" },
+    }, required: ["order_id"], additionalProperties: false },
+  }];
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const adapter = createAfterHoursEquityAdapter(() => ({
     tools,
@@ -58,7 +65,9 @@ function fixture() {
         case "get_equity_quotes": return { results: Array.isArray(args.symbols) && args.symbols.includes("AAPL")
           ? [{ quote: { ...book, symbol: "AAPL", venue_bid_time: heldBidAt } }] : [{ quote: book }] };
         case "review_equity_order": return review;
-        case "get_equity_orders": return { orders: args.state_group === "open" ? [] : [brokerOrder] };
+        case "get_equity_orders":
+          afterOrderRead();
+          return { orders: args.state_group === "open" ? [] : [brokerOrder] };
         case "get_advanced_orders": return { advanced_orders: [] };
         default: throw new Error("Unexpected call in the read-only broker fixture");
       }
@@ -68,6 +77,12 @@ function fixture() {
       calls.push({ name: "place_equity_order", args });
       return { order: { id: "real-order-id-in-fixture" } };
     },
+    async cancel(args, verify, check) {
+      beforeCancelVerification();
+      try { await verify(); check(); } catch { return "not_sent"; }
+      calls.push({ name: "cancel_equity_order", args });
+      return "requested";
+    },
   }), { now: () => now });
   return {
     adapter, calls, book,
@@ -75,6 +90,9 @@ function fixture() {
     updateEligibility: (patch: Record<string, unknown>) => { eligibility = { ...eligibility, ...patch }; },
     updateReview: (value: Record<string, unknown>) => { review = value; },
     updateOrder: (patch: Record<string, unknown>) => { brokerOrder = { ...brokerOrder, ...patch }; },
+    beforeCancelVerification: (action: () => void) => { beforeCancelVerification = action; },
+    afterOrderRead: (action: () => void) => { afterOrderRead = action; },
+    removeCancelTool: () => { tools.pop(); },
     changeAccount: () => { account = "synthetic-different-account"; },
     setHeldBook: (value: string) => { differentHolding = true; heldBidAt = value; },
   };
@@ -223,4 +241,119 @@ test("the transport cannot resend a scoped placement even after an HTTP authoriz
     assert.deepEqual(redirects, ["error"]);
     assert.equal(refreshes, 1);
   } finally { release(); await transport.close(); }
+});
+
+test("scoped cancel re-reads the exact same-account buy ticket and refuses terminal or changed identity before dispatch", async () => {
+  for (const scenario of ["working", "fully-filled", "wrong-id", "sell", "stop", "changed-account", "changed-after-order-read",
+    "wrong-response-account", "malformed-terms", "unavailable-tool"] as const) {
+    const f = fixture();
+    const { accountPin } = await f.adapter.facts("SPY", session);
+    const order: OrderRecord = { ...ticket, brokerOrderId: cancelId, status: "partially_filled", filledQuantity: 1,
+      intent: { ...ticket.intent, side: "buy" },
+      extendedProtection: { state: "triggered", triggerPrice: 490, limitFloor: 490, remainingShares: 1 } };
+    f.updateOrder({ id: cancelId, side: "buy", state: "partially_filled" });
+    if (scenario === "fully-filled") f.beforeCancelVerification(() => f.updateOrder({ state: "filled", cumulative_quantity: "2" }));
+    if (scenario === "wrong-id") f.updateOrder({ id: "11111111-1111-4111-8111-111111111112" });
+    if (scenario === "sell") f.updateOrder({ side: "sell" });
+    if (scenario === "stop") f.updateOrder({ stop_price: "490.00" });
+    if (scenario === "changed-account") f.beforeCancelVerification(f.changeAccount);
+    if (scenario === "changed-after-order-read") f.afterOrderRead(f.changeAccount);
+    if (scenario === "wrong-response-account") f.updateOrder({ account_number: "different-account" });
+    if (scenario === "malformed-terms") f.updateOrder({ quantity: [2] });
+    if (scenario === "unavailable-tool") f.removeCancelTool();
+    let finalChecks = 0;
+    assert.equal(await f.adapter.cancelTriggeredBuy!(order, accountPin, "all_day_hours", () => { finalChecks++; }),
+      scenario === "working" ? "requested" : scenario === "unavailable-tool" ? "unavailable" : "not_sent", scenario);
+    const writes = f.calls.filter(({ name }) => name === "cancel_equity_order");
+    assert.deepEqual(writes, scenario === "working" ? [{ name: "cancel_equity_order", args: {
+      account_number: "synthetic-dedicated-account", order_id: cancelId,
+    } }] : [], scenario);
+    assert.equal(finalChecks, scenario === "working" ? 1 : 0, scenario);
+  }
+});
+
+test("one armed equity cancel survives neither an HTTP auth replay nor an unarmed, foreign or redirected request", async () => {
+  const calls: unknown[] = [];
+  let refreshes = 0, verified = 0, finalChecks = 0;
+  const args = { account_number: "fixture-account", order_id: cancelId };
+  const wire = createEquityPlacementDispatch(async (_url, init) => {
+    calls.push([init?.redirect, JSON.parse(init?.body as string).params.arguments]);
+    return new Response("Unauthorized", { status: 401 });
+  });
+  const transport = new StreamableHttpTransport({
+    url: "https://fixture.invalid/mcp", fetch: wire.fetch,
+    authProvider: { async token() { return undefined; }, async onUnauthorized() { refreshes++; } },
+  });
+  const send = (arguments_ = args) => transport.send({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "cancel_equity_order", arguments: arguments_ },
+  });
+  const verify = async () => { verified++; };
+  const check = () => { finalChecks++; };
+  await transport.start();
+  try {
+    await assert.rejects(send(), /No live binding/);
+    for (const foreign of [{ ...args, account_number: "other" }, { ...args, order_id: "other" }]) {
+      assert.equal((await wire.cancel(args, verify, check, () => send(foreign))).sent, false);
+    }
+    const once = await wire.cancel(args, verify, check, () => send());
+    assert.deepEqual(calls, [["error", args]], "the transport must dispatch exactly one cancel POST");
+    assert.equal(once.sent, true);
+    assert.ok("error" in once);
+    assert.match(String(once.error), /No live binding/);
+    assert.deepEqual([verified, finalChecks, refreshes], [1, 1, 1]);
+  } finally { await transport.close(); }
+});
+
+test("a guarded cancel checks the live lock after auth and pinned reads, not before them", async () => {
+  let locked = false, tokenRead = false, writes = 0;
+  const args = { account_number: "fixture-account", order_id: cancelId };
+  const wire = createEquityPlacementDispatch(async () => {
+    writes++;
+    return new Response("No cancel expected", { status: 500 });
+  });
+  const transport = new StreamableHttpTransport({ url: "https://fixture.invalid/mcp", fetch: wire.fetch,
+    authProvider: { async token() { tokenRead = true; return undefined; } },
+  });
+  await transport.start();
+  try {
+    const result = await wire.cancel(args, async () => {
+      assert.equal(tokenRead, true);
+      locked = true;
+    }, () => {
+      if (locked) throw new Error("live lock changed");
+    }, () => transport.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cancel_equity_order", arguments: args } }));
+    assert.equal(result.sent, false);
+    assert.ok("error" in result);
+    assert.match(String(result.error), /live lock changed/);
+    assert.equal(writes, 0);
+  } finally { await transport.close(); }
+});
+
+test("a cancel whose request times out during broker verification cannot reach the network later", async () => {
+  let writes = 0;
+  const args = { account_number: "fixture-account", order_id: cancelId };
+  const wire = createEquityPlacementDispatch(async () => {
+    writes++;
+    return new Response("No cancel expected", { status: 500 });
+  });
+  const entered = Promise.withResolvers<void>(), verified = Promise.withResolvers<void>(), timeout = Promise.withResolvers<never>();
+  const message = { method: "POST", body: JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cancel_equity_order", arguments: args },
+  }) };
+  let request: Promise<Response> | undefined;
+  const guarded = wire.cancel(args, async () => {
+    entered.resolve();
+    await verified.promise;
+  }, () => assert.fail("closed request cannot reach the final check"), () => {
+    request = wire.fetch("https://fixture.invalid/mcp", message);
+    return Promise.race([request, timeout.promise]);
+  });
+  await entered.promise;
+  timeout.reject(new Error("request timed out"));
+  assert.equal((await guarded).sent, false);
+  verified.resolve();
+  assert.ok(request);
+  await assert.rejects(request, /no longer active/);
+  assert.equal(writes, 0);
 });

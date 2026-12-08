@@ -15,6 +15,7 @@ import {
   extendedProtectionUnavailable,
   failedChecks,
   fractionalQuoteLabel,
+  hasTriggeredWorkingBuy,
   freshReconcileEquityForm,
   isBrokerOrderId,
   isCashSettledOption,
@@ -236,6 +237,18 @@ describe("extended protection", () => {
   const withProtection = (p: unknown) =>
     ({ ...fixtureOrder("p", "filled"), extendedProtection: p }) as unknown as ReturnType<typeof fixtureOrder>;
 
+  it("warns when a triggered parent buy can still fill, including with an error", () => {
+    const triggered = protection({ state: "triggered" });
+    const working = fixtureOrder("p", "submitted", { extendedProtection: triggered });
+    expect(hasTriggeredWorkingBuy(working)).toBe(true);
+    expect(hasTriggeredWorkingBuy({ ...working, status: "partially_filled", error: "Cancellation unconfirmed" })).toBe(true);
+    expect(hasTriggeredWorkingBuy({ ...working, status: "filled" })).toBe(false);
+    expect(hasTriggeredWorkingBuy({ ...working, status: "cancelled" })).toBe(false);
+    expect(hasTriggeredWorkingBuy({ ...working, extendedProtection: protection() })).toBe(false);
+    expect(hasTriggeredWorkingBuy({ ...working, extendedProtection: undefined })).toBe(false);
+    expect(hasTriggeredWorkingBuy({ ...working, intent: { ...working.intent, side: "sell" } })).toBe(false);
+  });
+
   it("labels every protection state", () => {
     expect(EXTENDED_PROTECTION_LABEL).toEqual({
       awaiting_fill: "Waiting for confirmed fill",
@@ -249,7 +262,7 @@ describe("extended protection", () => {
   it("never describes monitoring as guaranteed or broker-native", () => {
     const guidance = extendedProtectionGuidance("monitoring");
     expect(guidance).toContain("not a guaranteed or broker-native stop");
-    expect(extendedProtectionGuidance("triggered")).toContain("not confirmed");
+    expect(extendedProtectionGuidance("triggered")).toContain("may not have been sent or confirmed");
   });
 
   it("reads a valid payload and shows trigger, floor, remaining and check age", () => {
@@ -287,26 +300,26 @@ describe("extended protection", () => {
     expect(extendedProtectionDisplayLabel(triggered, now)).toBe("Triggered; sale not confirmed");
   });
 
-  it("derives paused/unconfirmed when monitoring or triggered carries a parent error with shares remaining", () => {
+  it("surfaces parent warnings without asserting monitoring is paused", () => {
     const err = "Managed risk denied the protective sale; protection unavailable.";
     for (const state of ["monitoring", "triggered"] as const) {
       const p = extendedProtectionOf(withProtection(protection({ state })))!;
       expect(extendedProtectionUnavailable(p, err)).toBe(true);
-      expect(extendedProtectionDisplayLabel(p, now, false, err)).toBe("Protection unconfirmed; monitoring paused");
+      expect(extendedProtectionDisplayLabel(p, now, false, err)).toBe("Protection status needs attention");
       const guidance = extendedProtectionDisplayGuidance(p, now, false, err);
       expect(guidance).toContain(err);
       expect(guidance).toContain("check the position in Robinhood");
+      expect(guidance).not.toContain("monitoring paused");
     }
-    // No shares left, a blank error, or a non-monitoring state keeps the
-    // ordinary label: the paused derivation needs all of its conditions.
+    // A warning also matters without confirmed shares and after terminal state.
     const drained = extendedProtectionOf(withProtection(protection({ remainingShares: 0 })))!;
-    expect(extendedProtectionUnavailable(drained, err)).toBe(false);
-    expect(extendedProtectionDisplayLabel(drained, now, false, err)).toBe("Best-effort local monitoring");
+    expect(extendedProtectionUnavailable(drained, err)).toBe(true);
+    expect(extendedProtectionDisplayGuidance(drained, now, false, err)).toContain(err);
     const blank = extendedProtectionOf(withProtection(protection()))!;
     expect(extendedProtectionUnavailable(blank, "  ")).toBe(false);
     expect(extendedProtectionDisplayLabel(blank, now, false, "  ")).toBe("Best-effort local monitoring");
     const complete = extendedProtectionOf(withProtection(protection({ state: "complete" })))!;
-    expect(extendedProtectionUnavailable(complete, err)).toBe(false);
+    expect(extendedProtectionUnavailable(complete, err)).toBe(true);
     // Pending orders keep their proposed-terms behavior, error or not.
     const pending = extendedProtectionOf(withProtection(protForPending()))!;
     expect(extendedProtectionDisplayLabel(pending, now, true, err)).toBe("Proposed local protection");
