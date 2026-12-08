@@ -20,7 +20,7 @@ const recordDecisionSchema = Type.Object({
   rationale: Type.String({ description: "Why this decision follows the protocol.", minLength: 1, maxLength: 4000 }),
   confidence: Type.Optional(Type.Number({ description: "Confidence in the decision, 0 to 1.", minimum: 0, maximum: 1 })),
   evidence: Type.Array(Type.String({ minLength: 1, maxLength: 400 }), {
-    description: "Citations to tool outputs: tool name plus what it showed and when. At least one.",
+    description: "At least one brief citation. Each is at most 400 characters: name the tool, the relevant result, and when. Do not paste raw output.",
     minItems: 1,
     maxItems: 20,
   }),
