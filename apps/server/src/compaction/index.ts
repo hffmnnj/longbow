@@ -49,10 +49,12 @@ export function nativeCompactionHook(log: Logger): CompactionHooks["beforeCompac
         ...compaction.messages,
         { role: "user" as const, content: compaction.instructions, timestamp: Date.now() },
       ];
-      const item = await compactRemotely(api.models, model, messages, { signal: context.abortSignal });
+      const { item, usage } = await compactRemotely(api.models, model, messages, { signal: context.abortSignal });
       context.abortSignal?.throwIfAborted();
       const summary = encodeCheckpoint(item);
-      log.info("native Codex compaction", { messages: compaction.messages.length, itemBytes: Buffer.byteLength(JSON.stringify(item)) });
+      log.info("native Codex compaction", { model: `${ref.provider}/${ref.modelId}`, messages: compaction.messages.length, itemBytes: Buffer.byteLength(JSON.stringify(item)),
+        usageReported: usage !== undefined, ...(usage === undefined ? {} : { inputCount: usage.inputTokens, outputCount: usage.outputTokens,
+          ...(usage.cachedInputTokens === undefined ? {} : { cachedInputCount: usage.cachedInputTokens }) }) });
       return { summary };
     } catch (error) {
       // A task abort is settled by pi-durable, not by either compaction path.

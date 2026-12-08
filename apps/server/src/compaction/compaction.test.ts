@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
@@ -30,10 +31,10 @@ function sse(events: unknown[]): Response {
   }), { headers: { "content-type": "text/event-stream" } });
 }
 
-function compactSse(output: unknown[] = [item]): Response {
+function compactSse(output: unknown[] = [item], usage: unknown = { input_tokens: 20, output_tokens: 5 }): Response {
   return sse([
     ...output.map((value) => ({ type: "response.output_item.done", item: value })),
-    { type: "response.completed", response: { status: "completed", output, usage: { input_tokens: 20, output_tokens: 5 } } },
+    { type: "response.completed", response: { status: "completed", output, usage } },
   ]);
 }
 
@@ -85,9 +86,25 @@ test("remote request uses Codex Responses, a final compaction trigger, and valid
     ]);
     return compactSse();
   } });
-  assert.deepEqual(result, item);
+  assert.deepEqual(result, { item, usage: { inputTokens: 20, outputTokens: 5 } });
   assert.equal(requests, 1);
 });
+
+test("native usage keeps cached input separate without adding it to the provider total", async () => {
+  const { models, model } = await testModels();
+  const result = await compactRemotely(models, model, messages, { fetch: async () => compactSse([item], {
+    input_tokens: 1234, output_tokens: 56, input_tokens_details: { cached_tokens: 900 }, ignored: "private response text",
+  }) });
+  assert.deepEqual(result, { item, usage: { inputTokens: 1234, outputTokens: 56, cachedInputTokens: 900 } });
+});
+
+for (const invalid of [null, {}, { input_tokens: -1, output_tokens: 5 }, { input_tokens: 4, output_tokens: 5, input_tokens_details: { cached_tokens: 6 } }]) {
+  test("missing or invalid usage does not invalidate a native checkpoint", async () => {
+    const { models, model } = await testModels();
+    const result = await compactRemotely(models, model, messages, { fetch: async () => compactSse([item], invalid) });
+    assert.deepEqual(result, { item });
+  });
+}
 
 for (const [name, response] of [
   ["zero items", () => compactSse([])],
@@ -151,7 +168,7 @@ async function populate(conversation: Conversation): Promise<void> {
   }
 }
 
-for (const scenario of ["native", "network failure", "invalid response", "meta", "other codex model", "child", "embedded malformed marker"] as const) {
+for (const scenario of ["native", "native missing usage", "network failure", "invalid response", "meta", "other codex model", "child", "embedded malformed marker"] as const) {
   test(`pi-durable compaction integration: ${scenario}`, async () => {
     let triggers = 0;
     let summaries = 0;
@@ -164,6 +181,7 @@ for (const scenario of ["native", "network failure", "invalid response", "meta",
         if (triggers === 2) assert.deepEqual(input.filter((entry) => entry.type === "compaction"), [item], "repeated compaction must replay the prior checkpoint");
         if (scenario === "network failure") throw new Error("never log private transport details");
         if (scenario === "invalid response") return compactSse([]);
+        if (scenario === "native missing usage") return compactSse([item], null);
         return compactSse();
       }
       summaries++;
@@ -203,12 +221,32 @@ for (const scenario of ["native", "network failure", "invalid response", "meta",
         assert.equal(summaries, 0);
         assert.ok(text.includes("LONGBOW_CODEX_COMPACTION_V1"));
         assert.equal(infos.length, 1);
+        const info = infos[0] as Record<string, unknown>;
+        assert.equal(info["model"], "openai-codex/gpt-6.2-sol");
+        assert.equal(info["usageReported"], true);
+        assert.equal(info["inputCount"], 20);
+        assert.equal(info["outputCount"], 5);
+        assert.equal(info["cachedInputCount"], undefined);
+        const logModule = new URL("../log.ts", import.meta.url).href;
+        const rendered = spawnSync(process.execPath, ["--input-type=module", "-e", `import { createLogger } from ${JSON.stringify(logModule)}; let s=""; for await (const c of process.stdin) s+=c; createLogger("test").info("native Codex compaction", JSON.parse(s));`], { input: JSON.stringify(info), encoding: "utf8" });
+        assert.equal(rendered.status, 0, rendered.stderr);
+        const logged = JSON.parse(rendered.stdout) as Record<string, unknown>;
+        assert.equal(logged["inputCount"], 20, "production log redaction must not hide usage");
+        assert.equal(logged["outputCount"], 5);
         await populate(conversation);
         const repeated = await harness.waitForTask(await conversation.compact(undefined, CTX), CTX);
         assert.equal(repeated.state.outcome.status, "completed");
         assert.equal(triggers, 2);
         assert.equal(summaries, 0);
         assert.equal(infos.length, 2);
+      } else if (scenario === "native missing usage") {
+        assert.equal(triggers, 1);
+        assert.equal(summaries, 0);
+        assert.ok(text.includes("LONGBOW_CODEX_COMPACTION_V1"));
+        const info = infos[0] as Record<string, unknown>;
+        assert.equal(info["usageReported"], false);
+        assert.equal(info["inputCount"], undefined);
+        assert.equal(info["outputCount"], undefined);
       } else if (scenario === "embedded malformed marker") {
         assert.deepEqual(settled.state.outcome, { status: "completed", result: {} });
         assert.equal(triggers, 0);
