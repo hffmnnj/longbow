@@ -10,18 +10,38 @@ export function isNativeModel(model: { provider: string; id?: string; modelId?: 
   return NATIVE_SOL_MODELS.includes(model.id ?? model.modelId ?? "");
 }
 
+/** The provider's input total includes cached input; absent counters stay unknown. */
+export interface NativeCompactionUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+}
+
+function readUsage(value: unknown): NativeCompactionUsage | undefined {
+  if (!isRecord(value)) return undefined;
+  const inputTokens = value["input_tokens"];
+  const outputTokens = value["output_tokens"];
+  const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!valid(inputTokens) || !valid(outputTokens)) return undefined;
+  const details = value["input_tokens_details"];
+  const cached = isRecord(details) ? details["cached_tokens"] : undefined;
+  if (cached !== undefined && (!valid(cached) || cached > inputTokens)) return undefined;
+  return { inputTokens, outputTokens, ...(cached === undefined ? {} : { cachedInputTokens: cached }) };
+}
+
 /** Use pi-ai's request construction, OAuth refresh, SSE parser and cancellation rather than duplicating them. */
 export async function compactRemotely(
   models: Pick<Models, "streamSimple">,
   model: Model<Api>,
   messages: readonly Message[],
   options: Pick<ModelsSimpleStreamOptions, "fetch" | "signal"> = {},
-): Promise<CompactionItem> {
+): Promise<{ item: CompactionItem; usage?: NativeCompactionUsage }> {
   if (!isNativeModel(model)) throw new Error("unsupported_model");
   const timeout = AbortSignal.timeout(120_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const items = new Map<string, CompactionItem>();
   let completed = false;
+  let usage: NativeCompactionUsage | undefined;
   let bytes = 0;
   const collect = (candidate: unknown): void => {
     if (!isRecord(candidate) || candidate["type"] !== "compaction") return;
@@ -52,6 +72,7 @@ export async function compactRemotely(
         const response = event["response"];
         if (!isRecord(response) || (response["status"] !== undefined && response["status"] !== "completed")) throw new Error("invalid_compaction_completion");
         if (Array.isArray(response["output"])) for (const item of response["output"]) collect(item);
+        usage = readUsage(response["usage"]);
         completed = true;
       }
     },
@@ -61,5 +82,5 @@ export async function compactRemotely(
   signal.throwIfAborted();
   const item = items.values().next().value;
   if (!completed || items.size !== 1 || item === undefined) throw new Error("compaction_response_invalid");
-  return item;
+  return { item, ...(usage === undefined ? {} : { usage }) };
 }

@@ -115,7 +115,10 @@ the same instrument, but not separately verified reducing closes.
 - The Sol lead starts background compaction above an estimated 262,144 tokens with the current 500,000-token model window;
   the blocking threshold and approximately 40,000 recent tokens are unchanged. This is a trigger, not a hard cap, and
   compaction itself uses model tokens. Newly created helpers keep the original threshold. Compare persisted model input and cache-read
-  usage over comparable cycles before claiming savings; native compaction request usage is not included in those totals.
+  usage over comparable cycles before claiming savings. Native compaction requests are not in those persisted model
+  totals: successful requests log `usageReported`, `inputCount`, `outputCount`, and, when provided, `cachedInputCount`
+  with `native Codex compaction`. Input includes the cached subset; do not add it twice. Missing counters and failed,
+  aborted, or invalid compaction responses do not establish zero usage, so logs are not a complete billing ledger.
 - This installation currently overrides the main model to `openai-codex/gpt-6.2-sol#high` in the local env file as a responsiveness trial. Compare observed cycle latency and decision quality before retaining it; an initial SSE frame is not a measurement of model or browser latency. Risk settings and live-trading controls are unchanged by this trial.
 - ChatGPT sign-in (missing or expired): in `apps/server`, run `node scripts/codex-login.ts`, open the URL and code it
   writes to `codex-login-status.txt` in the system temp directory, then `systemctl --user restart robinhood-harness`. It is
