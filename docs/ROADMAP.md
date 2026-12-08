@@ -2,6 +2,13 @@
 
 ## Extended equity sessions — December 6, 2026
 
+- Triggered managed-buy remainder follow-up: after per-order owner confirmation,
+  request cancellation only for the verified original buy, reconcile late fills and
+  uncertain cancellation durably, and warn in both clients. Lifecycle tests and an
+  independent review passed without test broker orders or cancellations. Live broker
+  acceptance remains untested; synthetic protection remains best effort. Legacy buys
+  without a pinned original receipt must be checked in Robinhood.
+
 - Nasdaq's scheduled 23/5 launch and Robinhood's existing 24 Hour Market are
   distinct. The earlier #140 release provided overnight research only, not execution.
 - PR #142 was merged and deployed as `1a05a18`; Android 1.0.5 (build 6) was

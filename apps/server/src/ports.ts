@@ -134,7 +134,14 @@ export interface Store {
     list(): ManagedEquityClaim[];
     claim(order: OrderRecord, claim: ManagedEquityClaim): OrderRecord;
     apply(orderId: string, patch: OrderPatch, parent?: { id: string; patch: OrderPatch },
-      terminal?: Pick<ManagedEquityClaim, "terminalObservedAt" | "terminalVerifiedAt">): OrderRecord;
+      progress?: Pick<ManagedEquityClaim, "terminalObservedAt" | "terminalVerifiedAt" | "confirmedBrokerOrderId">): OrderRecord;
+  };
+  /** Owner-confirmed cancellation attempts never appear on the public order wire. */
+  managedBuyCancels?: {
+    active(orderId: string): ManagedBuyCancelClaim | undefined;
+    consume(orderId: string, confirmationId: string): boolean;
+    claim(order: OrderRecord, entry: ManagedEquityClaim, cancel: ManagedBuyCancelClaim): "claimed" | "duplicate" | "changed";
+    finish(confirmationId: string, state: Exclude<ManagedBuyCancelClaim["state"], "prepared">): void;
   };
 
   /** Records an equity observation; the first of each ET day and the max of each ET month are kept. */
@@ -169,6 +176,8 @@ export interface ManagedEquityClaim {
   route: "all_day_hours" | "regular_hours";
   phaseOpenedAt: number;
   claimedAt: number;
+  /** Exact receipt or owner-attested ID, saved atomically with the public order's ID. */
+  confirmedBrokerOrderId?: string;
   /** Last changed terminal observation, unaffected by later quote checks. */
   terminalObservedAt?: number;
   /** A later same-account read confirmed the terminal quantity again. */
@@ -177,6 +186,28 @@ export interface ManagedEquityClaim {
   cashUsd: number;
   triggerPrice: number;
   limitFloor: number;
+}
+
+export interface ManagedBuyCancelClaim {
+  orderId: string;
+  confirmationId: string;
+  brokerOrderId: string;
+  accountPin: string;
+  ticket: ManagedEquityClaim["ticket"];
+  route: ManagedEquityClaim["route"];
+  payloadDigest: string;
+  confirmedAt: number;
+  state: "prepared" | "requested" | "unconfirmed" | "not_sent";
+}
+
+export const BUY_CANCEL_CONFIRMATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export type TriggeredBuyCancelResult = { order: OrderRecord; outcome: "requested" | "unconfirmed" | "already_requested" };
+export class TriggeredBuyCancelError extends Error {
+  readonly status: 409 | 503;
+  constructor(status: 409 | 503, message: string) {
+    super(message);
+    this.status = status;
+  }
 }
 
 export interface OptionApprovalReceipt {
@@ -217,6 +248,7 @@ export interface OrderGate {
   approve(id: string): Promise<OrderRecord>;
   reject(id: string, reason?: string): Promise<OrderRecord>;
   reconcileEquity?(id: string, brokerOrderId: string): Promise<OrderRecord>;
+  cancelTriggeredBuy?(id: string, confirmationId: string): Promise<TriggeredBuyCancelResult>;
   /** Current halts for new entries. */
   halts(): Promise<HaltReason[]>;
 }

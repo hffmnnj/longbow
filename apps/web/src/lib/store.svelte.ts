@@ -451,6 +451,28 @@ class Harness {
     }
   }
 
+  async cancelTriggeredBuy(id: string, confirmationId: string) {
+    const api = this.#api;
+    if (!api) throw new Error("Not connected");
+    const key = `cancel-triggered-buy:${id}`;
+    if (this.busy[key]) throw new Error("Cancellation is already being requested");
+    const baseline = this.feed.orders.find((order) => order.id === id);
+    this.busy[key] = true;
+    try {
+      const result = await api.cancelTriggeredBuy(id, confirmationId);
+      if (result.order.id !== id || !["requested", "unconfirmed", "already_requested"].includes(result.outcome)) {
+        throw new Error("Unrecognized cancellation response; check Robinhood before trying again");
+      }
+      const current = this.feed.orders.find((order) => order.id === id);
+      if (current === undefined || current === baseline || current.updatedAt < result.order.updatedAt) {
+        this.feed = { ...this.feed, orders: upsertOrder(this.feed.orders, result.order) };
+      }
+      return result;
+    } finally {
+      this.busy[key] = false;
+    }
+  }
+
   async reject(id: string, reason?: string): Promise<void> {
     await this.#run(`order:${id}`, (a) => a.reject(id, reason?.trim() || undefined), "Could not reject the order");
   }

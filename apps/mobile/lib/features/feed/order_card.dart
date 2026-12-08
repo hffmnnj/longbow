@@ -8,6 +8,7 @@ import 'package:longbow/data/data.dart';
 import 'package:longbow/domain/orders.dart';
 import 'package:longbow/features/shared/shared.dart';
 import 'package:longbow/models/models.dart';
+import 'package:uuid/uuid.dart';
 
 import 'risk_checks.dart';
 
@@ -135,6 +136,13 @@ class ExtendedProtectionBox extends ConsumerWidget {
               extendedProtectionDisplayGuidance(protection, nowMs: nowMs, pendingApproval: order.status == OrderStatus.pendingApproval, parentError: order.error),
               style: LbText.muted(context, size: 12.5),
             ),
+            if (hasTriggeredWorkingBuy(order)) ...[
+              const SizedBox(height: 8),
+              Text(
+                'The buy remainder may still fill while protection is triggered. Additional shares may be unprotected until the buy is confirmed stopped and fills reconciled.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(color: c.foreground),
+              ),
+            ],
             const SizedBox(height: 8),
             KeyValueList(
               rows: [
@@ -152,10 +160,94 @@ class ExtendedProtectionBox extends ConsumerWidget {
                 ),
               ],
             ),
+            if (hasTriggeredWorkingBuy(order) && order.brokerOrderId != null) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton(
+                  onPressed: () => showLbSheet<void>(context, (_) => CancelTriggeredBuyForm(order: order), title: 'Cancel buy remainder?'),
+                  child: const Text('Review cancellation of buy remainder'),
+                ),
+              ),
+            ],
           ],
         ),
       ),
     );
+  }
+}
+
+/// One explicit confirmation authorizes at most one cancellation request.
+class CancelTriggeredBuyForm extends ConsumerStatefulWidget {
+  const CancelTriggeredBuyForm({super.key, required this.order});
+  final OrderRecord order;
+
+  @override
+  ConsumerState<CancelTriggeredBuyForm> createState() => _CancelTriggeredBuyFormState();
+}
+
+class _CancelTriggeredBuyFormState extends ConsumerState<CancelTriggeredBuyForm> {
+  bool _confirmed = false;
+  bool _submitting = false;
+  bool _attempted = false;
+  String? _message;
+
+  @override
+  void didUpdateWidget(CancelTriggeredBuyForm oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.order.id != widget.order.id && !_submitting) {
+      _confirmed = false;
+      _attempted = false;
+      _message = null;
+    }
+  }
+
+  Future<void> _submit() async {
+    if (!_confirmed || _submitting || _attempted) return;
+    final id = widget.order.id;
+    setState(() { _submitting = true; _attempted = true; });
+    try {
+      final result = await ref.read(harnessProvider.notifier).cancelTriggeredBuy(id, const Uuid().v4());
+      if (!mounted || widget.order.id != id) return;
+      setState(() => _message = result.outcome == 'unconfirmed'
+          ? 'The cancellation request is unconfirmed. Check the order in Robinhood; do not retry.'
+          : 'A cancellation request was recorded. The buy is not confirmed canceled; it can still fill until Robinhood confirms otherwise.');
+    } catch (_) {
+      if (!mounted || widget.order.id != id) return;
+      setState(() => _message = 'The request may have reached Longbow. Check the order in Robinhood before taking further action; do not retry blindly.');
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final order = widget.order;
+    final i = order.intent;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+      const Text('This requests cancellation of the unfilled remainder only, not your protective stops. The buy may still fill and the request does not confirm cancellation. Longbow will reconcile reported fills.'),
+      const SizedBox(height: 12),
+      KeyValueList(rows: [
+        KeyValueRow('Symbol', value: i.symbol, mono: false),
+        const KeyValueRow('Side', value: 'Buy', mono: false),
+        KeyValueRow('Original quantity', value: '${qtyFor(i.symbol, i.quantity)} ${qtyUnit(i.symbol)}'),
+        if (order.filledQuantity != null)
+          KeyValueRow('Confirmed filled', value: '${qtyFor(i.symbol, order.filledQuantity!)} ${qtyUnit(i.symbol)}'),
+        KeyValueRow('Limit', value: usd(i.limitPrice)),
+        KeyValueRow('Created', value: etStamp(order.createdAt), mono: false),
+      ]),
+      if (!_attempted) ...[
+        const SizedBox(height: 12),
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Checkbox(value: _confirmed, onChanged: _submitting ? null : (value) => setState(() => _confirmed = value ?? false)),
+          const Expanded(child: Text('I confirm cancellation of the unfilled remainder of this exact buy order.')),
+        ]),
+      ],
+      if (_message != null) ...[const SizedBox(height: 12), Text(_message!)],
+      const SizedBox(height: 12),
+      if (!_attempted) FilledButton(onPressed: _confirmed && !_submitting ? _submit : null, child: const Text('Request cancellation')),
+      TextButton(onPressed: _submitting ? null : () => Navigator.of(context).pop(), child: Text(_attempted ? 'Close' : 'Keep buy')),
+    ]);
   }
 }
 

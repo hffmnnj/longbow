@@ -25,6 +25,59 @@ class _FakeClock extends Clock {
 }
 
 void main() {
+  testWidgets('triggeredWorkingBuy_warnsUntilParentIsTerminal', (tester) async {
+    const protection = ExtendedProtection(
+      state: ExtendedProtectionState.triggered,
+      triggerPrice: 400,
+      limitFloor: 398,
+      remainingShares: 2,
+    );
+    final container = ProviderContainer(overrides: [
+      clockProvider.overrideWith(() => _FakeClock(DateTime.utc(2026, 12, 8))),
+    ]);
+    addTearDown(container.dispose);
+
+    Future<void> show(OrderRecord o) async {
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: buildLongbowTheme(Brightness.dark),
+          home: Scaffold(body: SingleChildScrollView(child: ExtendedProtectionBox(order: o))),
+        ),
+      ));
+      await tester.pump();
+    }
+
+    final working = order('working', status: OrderStatus.submitted, error: 'Cancellation unconfirmed')
+        .copyWith(brokerOrderId: 'broker-id', extendedProtection: () => protection);
+    await show(working);
+    expect(find.textContaining('The buy remainder may still fill'), findsOneWidget);
+    expect(find.text('Review cancellation of buy remainder'), findsOneWidget);
+    await show(working.copyWith(status: OrderStatus.partiallyFilled));
+    expect(find.textContaining('Additional shares may be unprotected'), findsOneWidget);
+    await show(working.copyWith(status: OrderStatus.cancelled));
+    expect(find.textContaining('The buy remainder may still fill'), findsNothing);
+    expect(find.text('Review cancellation of buy remainder'), findsNothing);
+    const grace = 'Final fill quantity is not yet verified. Late fills may still be recorded.';
+    await show(working.copyWith(
+      status: OrderStatus.cancelled,
+      error: grace,
+      extendedProtection: () => const ExtendedProtection(
+        state: ExtendedProtectionState.triggered, triggerPrice: 400, limitFloor: 398, remainingShares: 0,
+      ),
+    ));
+    expect(find.textContaining(grace), findsOneWidget);
+    expect(find.textContaining('monitoring paused'), findsNothing);
+    await show(working.copyWith(status: OrderStatus.filled));
+    expect(find.textContaining('The buy remainder may still fill'), findsNothing);
+    await show(working.copyWith(extendedProtection: () => null));
+    expect(find.textContaining('The buy remainder may still fill'), findsNothing);
+    await show(working.copyWith(extendedProtection: () => const ExtendedProtection(
+      state: ExtendedProtectionState.monitoring, triggerPrice: 400, limitFloor: 398, remainingShares: 2,
+    )));
+    expect(find.textContaining('The buy remainder may still fill'), findsNothing);
+  });
+
   testWidgets('protectionBox_crossesStaleBoundaryWhenClockAdvances', (tester) async {
     const checkedAt = 1765000000000;
     final start = DateTime.fromMillisecondsSinceEpoch(checkedAt, isUtc: true);
@@ -104,7 +157,7 @@ void main() {
 
     // Fresh check, shares remaining, parent error: paused/unconfirmed,
     // never confirmed active monitoring, with the actionable error shown.
-    expect(find.text('PROTECTION UNCONFIRMED; MONITORING PAUSED'), findsOneWidget);
+    expect(find.text('PROTECTION STATUS NEEDS ATTENTION'), findsOneWidget);
     expect(find.text('BEST-EFFORT LOCAL MONITORING'), findsNothing);
     expect(find.textContaining(err), findsOneWidget);
     expect(find.textContaining('check the position in Robinhood'), findsOneWidget);

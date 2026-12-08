@@ -270,6 +270,7 @@ describe("24 Hour Market reducing-sale gate", () => {
     let beforeSend = () => {};
     let afterReview = () => {};
     let placement: (order: OrderRecord) => Promise<string> = async () => "broker-24h-1";
+    let cancelBuy: NonNullable<AfterHoursEquityAdapter["cancelTriggeredBuy"]> = async () => "unavailable";
     let quoteTime = () => now - 1_000;
     let spread = 0.10;
     let price = 150;
@@ -286,6 +287,7 @@ describe("24 Hour Market reducing-sale gate", () => {
     const calls = { placement: 0, review: 0, accountPins: [] as string[], tickets: [] as Array<{ intent: OrderIntent; marketHours: string | undefined }>,
       adoption: [] as Array<NonNullable<Parameters<AfterHoursEquityAdapter["state"]>[3]>> };
     const adapter: AfterHoursEquityAdapter = {
+      cancelTriggeredBuy: (...args) => cancelBuy(...args),
       async facts(symbol) {
         return { accountPin, observedFrom: now, lastTradeAt: quoteTime(), workingEquityIds, changedEquityIds,
           quote: { symbol, at: quoteTime(), last: price, bid: price - spread / 2, ask: price + spread / 2 },
@@ -333,6 +335,7 @@ describe("24 Hour Market reducing-sale gate", () => {
       setAccount: (value: string) => { accountPin = value; },
       beforeSend: (action: () => void) => { beforeSend = action; }, afterReview: (action: () => void) => { afterReview = action; },
       setPlacement: (action: typeof placement) => { placement = action; },
+      setCancelBuy: (action: typeof cancelBuy) => { cancelBuy = action; },
       setQuoteTime: (fn: () => number) => { quoteTime = fn; },
       setSpread: (value: number) => { spread = value; },
       setPrice: (value: number) => { price = value; },
@@ -649,6 +652,183 @@ describe("24 Hour Market reducing-sale gate", () => {
   });
 
   const purchase = (): OrderIntent => ({ ...baseIntent(), quantity: 2, timeStopDate: "2026-12-21" });
+  const parentBrokerId = "11111111-1111-4111-8111-111111111111";
+  const confirmationA = "22222222-2222-4222-8222-22222222222a";
+  const confirmationB = "22222222-2222-4222-8222-22222222222b";
+  const confirmationC = "22222222-2222-4222-8222-22222222222c";
+  async function triggerWorkingBuy(f: ReturnType<typeof fixture>) {
+    f.setPosition(0);
+    f.setPlacement(async (order) => order.intent.side === "buy" ? parentBrokerId : "protective-child");
+    const parent = await f.gate.submit(purchase());
+    assert.equal(parent.brokerOrderId, parentBrokerId);
+    f.setWorkingIds([parentBrokerId]);
+    f.setPrice(135);
+    await f.gate.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    return parent.id;
+  }
+
+  it("spends one owner confirmation on the pinned parent, keeps the ACK nonterminal and reconciles a late fill after restart", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "equity-cancel-")), "store.sqlite");
+    const f = fixture(night, "auto", undefined, path);
+    const id = await triggerWorkingBuy(f);
+    const reopened = openStore(path, { now: () => night });
+    const writes: unknown[] = [];
+    const started = Promise.withResolvers<void>(), dispatched = Promise.withResolvers<void>();
+    f.setCancelBuy(async (order, pin, route, check) => {
+      const claim = reopened.managedBuyCancels!.active(id);
+      assert.equal(claim?.state, "prepared", "durable before the effect boundary");
+      assert.equal(claim?.confirmationId, confirmationA);
+      assert.equal(claim?.brokerOrderId, parentBrokerId);
+      assert.deepEqual(claim?.ticket, { symbol: "AAPL", side: "buy", quantity: 2, limitPrice: 150, orderType: "limit", timeInForce: "day" });
+      check();
+      writes.push([order.brokerOrderId, pin, route, order.intent.side]);
+      started.resolve();
+      await dispatched.promise; // The first request may have reached the broker.
+      return "requested";
+    });
+    const pending = f.gate.cancelTriggeredBuy(id, confirmationA);
+    await Promise.race([started.promise, pending.then(() => assert.fail("cancel did not reach the broker fixture"))]);
+    const duplicate = await f.recreateGate().cancelTriggeredBuy(id, confirmationB);
+    assert.equal(duplicate.outcome, "already_requested");
+    assert.match(duplicate.order.error ?? "", /unconfirmed.*do not retry/i);
+    dispatched.resolve();
+    const first = await pending;
+    assert.equal(first.outcome, "requested");
+    assert.equal(first.order.status, "submitted");
+    assert.equal(first.order.filledQuantity, 0);
+    assert.match(first.order.error ?? "", /request was sent.*may still fill/);
+    const restarted = f.recreateGate();
+    await restarted.recover();
+    assert.deepEqual(await restarted.cancelTriggeredBuy(id, confirmationA), { order: first.order, outcome: "already_requested" });
+    assert.deepEqual(writes, [[parentBrokerId, "account-a", "all_day_hours", "buy"]]);
+
+    f.setState(parentBrokerId, { status: "cancelled", filledQuantity: 0 });
+    f.setWorkingIds([]);
+    await restarted.tick();
+    assert.match(reopened.getOrder(id)?.error ?? "", /final fill quantity is not yet verified/);
+    await assert.rejects(restarted.cancelTriggeredBuy(id, confirmationC), { status: 409 });
+    f.setNow(night + 60_000);
+    f.setPosition(1);
+    f.setState(parentBrokerId, { status: "cancelled", filledQuantity: 1, averageFillPrice: 150 });
+    await restarted.tick();
+    assert.equal(reopened.getOrder(id)?.filledQuantity, 1);
+    assert.equal(reopened.getOrder(id)?.extendedProtection?.remainingShares, 1);
+    assert.match(reopened.getOrder(id)?.error ?? "", /final fill quantity is not yet verified/);
+    const child = reopened.ordersSince(0).find((o) => o.brokerOrderId === "protective-child");
+    assert.ok(child);
+    assert.deepEqual([child.intent.side, child.intent.quantity, child.intent.limitPrice], ["sell", 1, 140]);
+    await assert.rejects(restarted.cancelTriggeredBuy(child.id, confirmationC), { status: 409 });
+    assert.equal(writes.length, 1, "does not cancel the protective child or re-send the parent cancel");
+  });
+
+  it("never repeats an ambiguous or crash-prepared cancel against a working parent after SQLite reopen", async () => {
+    for (const outcome of ["ambiguous", "crash-prepared"] as const) {
+      const path = join(mkdtempSync(join(tmpdir(), "equity-uncertain-cancel-")), "store.sqlite");
+      const f = fixture(night, "auto", undefined, path);
+      const id = await triggerWorkingBuy(f);
+      let writes = 0;
+      f.setCancelBuy(async (_order, _pin, _route, check) => {
+        check();
+        writes++;
+        throw new Error("lost broker response after send");
+      });
+      if (outcome === "ambiguous") {
+        const result = await f.gate.cancelTriggeredBuy(id, confirmationA);
+        assert.equal(result.outcome, "unconfirmed");
+        assert.equal(result.order.status, "submitted");
+        assert.match(result.order.error ?? "", /unconfirmed.*do not retry/i);
+      } else {
+        const row = f.store.getOrder(id)!, entry = f.store.managedEquity!.get(id)!;
+        const db = f.store.managedBuyCancels!;
+        assert.equal(db.consume(id, confirmationA), true);
+        const attempt = { orderId: id, confirmationId: confirmationA, brokerOrderId: parentBrokerId, accountPin: entry.accountPin,
+          route: entry.route, ticket: entry.ticket, payloadDigest: entry.payloadDigest, confirmedAt: night, state: "prepared" as const };
+        assert.equal(db.claim({ ...row, brokerOrderId: confirmationB }, entry, attempt), "changed");
+        assert.equal(db.claim(row, entry, { ...attempt, accountPin: "wrong-account" }), "changed");
+        assert.equal(db.active(id), undefined);
+        assert.equal(db.claim(row, entry, attempt), "claimed");
+      }
+      const restarted = f.recreateGate();
+      await restarted.recover();
+      await restarted.tick();
+      const repeat = await restarted.cancelTriggeredBuy(id, confirmationB);
+      assert.equal(repeat.outcome, "already_requested");
+      assert.match(repeat.order.error ?? "", /unconfirmed.*do not retry/i);
+      assert.equal(writes, outcome === "ambiguous" ? 1 : 0);
+    }
+  });
+
+  it("uses a new owner confirmation after a definite no-send, never after a stale ID or blocked controls", async () => {
+    const f = fixture();
+    const id = await triggerWorkingBuy(f);
+    let preflights = 0, writes = 0;
+    f.setCancelBuy(async (_order, _pin, _route, check) => {
+      await Promise.resolve();
+      if (++preflights === 1) f.store.patchSettings({ killSwitch: true });
+      try { check(); } catch { return "not_sent"; }
+      writes++;
+      return "requested";
+    });
+    await assert.rejects(f.gate.cancelTriggeredBuy(id, confirmationA), { status: 409 });
+    assert.equal(f.store.managedBuyCancels!.active(id), undefined);
+    assert.match(f.store.getOrder(id)?.error ?? "", /review the original buy in Longbow/);
+    f.store.patchSettings({ killSwitch: false });
+    await assert.rejects(f.recreateGate().cancelTriggeredBuy(id, confirmationA.toUpperCase()), { status: 409 });
+    assert.equal(preflights, 1);
+
+    f.store.updateOrder(id, { brokerOrderId: parentBrokerId.replace(/1$/, "2") });
+    await assert.rejects(f.gate.cancelTriggeredBuy(id, confirmationB), { status: 409 });
+    f.store.updateOrder(id, { brokerOrderId: parentBrokerId });
+    const locked = f.readOnlyGate();
+    await assert.rejects(locked.cancelTriggeredBuy(id, confirmationC), { status: 409 });
+    await assert.rejects(f.gate.cancelTriggeredBuy(id, confirmationB), { status: 409 });
+    await assert.rejects(f.gate.cancelTriggeredBuy(id, confirmationC), { status: 409 });
+    assert.equal(writes, 0);
+    const fresh = await f.gate.cancelTriggeredBuy(id, "22222222-2222-4222-8222-22222222222d");
+    assert.equal(fresh.outcome, "requested");
+    assert.equal(writes, 1);
+  });
+
+  it("won’t pass an unrelated stop or an unconfirmed protection plan to cancellation", async () => {
+    const f = fixture();
+    const id = await triggerWorkingBuy(f);
+    const parent = f.store.getOrder(id)!;
+    const stop = f.store.addOrder({ createdAt: night, updatedAt: night, brokerOrderId: confirmationC, status: "submitted",
+      intent: { ...sale(), orderType: "stop_limit", stopPrice: 140, timeInForce: "gtc" }, verdict: { approved: true, isExit: true, checks: [] } });
+    let adapterCalls = 0;
+    f.setCancelBuy(async () => { adapterCalls++; return "requested"; });
+    f.store.updateOrder(id, { extendedProtection: { ...parent.extendedProtection!, state: "unconfirmed" } });
+    await assert.rejects(f.gate.cancelTriggeredBuy(id, confirmationA), { status: 409 });
+    await assert.rejects(f.gate.cancelTriggeredBuy(stop.id, confirmationB), { status: 409 });
+    assert.equal(adapterCalls, 0);
+    assert.deepEqual(f.store.getOrder(stop.id), stop);
+  });
+
+  it("refuses a cancellation whose confirmation expires or broker disconnects before the effect boundary", async () => {
+    for (const scenario of ["expired", "disconnected"] as const) {
+      const f = fixture();
+      const id = await triggerWorkingBuy(f);
+      let writes = 0;
+      const verifying = Promise.withResolvers<void>(), verified = Promise.withResolvers<void>();
+      f.setCancelBuy(async (_order, _pin, _route, check) => {
+        verifying.resolve();
+        await verified.promise;
+        try { check(); } catch { return "not_sent"; }
+        writes++;
+        return "requested";
+      });
+      const attempt = f.gate.cancelTriggeredBuy(id, confirmationA);
+      await Promise.race([verifying.promise, attempt.then(() => assert.fail("preflight did not start"))]);
+      if (scenario === "expired") f.setNow(night + 60_001);
+      else f.broker.statusState = "needs_auth";
+      verified.resolve();
+      await assert.rejects(attempt, { status: 409 });
+      assert.equal(writes, 0);
+      assert.equal(f.store.managedBuyCancels!.active(id), undefined);
+      assert.equal(f.store.getOrder(id)?.status, "submitted");
+    }
+  });
 
   it("binds the exact stop trigger and floor to owner approval and durably claims before transport", async () => {
     const f = fixture(night, "approve");
@@ -956,10 +1136,28 @@ describe("24 Hour Market reducing-sale gate", () => {
     await f.gate.tick();
     assert.equal(f.calls.placement, 1);
     f.setSpread(0.10);
-    f.setWorkingIds(["parent-book", "unrelated-reserving-order"]);
+    const nativeStop = f.store.addOrder({
+      createdAt: night, updatedAt: night,
+      intent: { ...sale(), quantity: 1, orderType: "stop_limit", stopPrice: 138, limitPrice: 137, timeInForce: "gtc" },
+      status: "submitted", brokerOrderId: "native-stop", verdict: { approved: true, isExit: true, checks: [] },
+    });
+    const cancellations: string[] = [];
+    Object.assign(f.broker, {
+      quotes: async () => [],
+      cancelOrder: async (id: string) => { cancellations.push(id); },
+      orderState: async (id: string) => {
+        assert.equal(id, "native-stop", "managed orders use only pinned reconciliation");
+        return { status: "submitted" as const };
+      },
+      executeStop: async () => assert.fail("not a harness-held stop"),
+    });
+    f.setWorkingIds(["parent-book", "native-stop"]);
     await f.gate.tick();
     assert.equal(f.calls.placement, 1);
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.deepEqual(f.store.getOrder(nativeStop.id), nativeStop);
+    assert.deepEqual(cancellations, []);
+    f.store.updateOrder(nativeStop.id, { status: "cancelled" }); // Owner cancellation, not part of protection.
     f.setWorkingIds(["parent-book"]);
     f.setChangedIds(["parent-book", "manual-round-trip-with-unchanged-balance"]);
     await f.gate.tick();
@@ -970,13 +1168,26 @@ describe("24 Hour Market reducing-sale gate", () => {
     assert.deepEqual(f.calls.tickets.slice(-1).map(({ intent, marketHours }) => [intent.quantity, intent.limitPrice, marketHours]), [[1, 140, "all_day_hours"]]);
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /buy remainder may still fill/i);
     f.setState("protect-2", { status: "filled", filledQuantity: 1, averageFillPrice: 140 });
     f.setPosition(0);
     const restarted = f.recreateGate();
     await restarted.tick();
-    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "awaiting_fill");
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
     assert.equal(f.store.getOrder(parent.id)?.status, "partially_filled");
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 0);
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /buy remainder may still fill/i);
     assert.equal((await restarted.submit(purchase())).status, "rejected_risk");
+
+    // A database written by the prior version can lose the visible latch
+    // after a child sells the first fill while the parent is still working.
+    const soldFirstFill = f.store.getOrder(parent.id)!;
+    f.store.updateOrder(parent.id, { extendedProtection: { ...soldFirstFill.extendedProtection!, state: "awaiting_fill" }, error: undefined });
+    const upgraded = f.recreateGate();
+    await upgraded.recover();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /buy remainder may still fill/i);
+    assert.equal(f.calls.placement, 2, "latch recovery makes no placement");
 
     const regular = Date.parse("2026-12-07T16:00:00Z");
     f.setNow(regular);
@@ -984,31 +1195,179 @@ describe("24 Hour Market reducing-sale gate", () => {
     f.setQuoteTime(() => regular - 1_000);
     f.setState("parent-book", { status: "cancelled", filledQuantity: 2, averageFillPrice: 150 });
     f.setPosition(1);
-    await restarted.tick();
+    await upgraded.tick();
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
     assert.deepEqual(f.calls.tickets.slice(-1).map(({ intent, marketHours }) => [intent.quantity, intent.limitPrice, marketHours]), [[1, 140, "regular_hours"]]);
     assert.equal(f.calls.placement, 3);
+    assert.deepEqual(cancellations, []);
+  });
+
+  it("persists a zero-fill breach in SQLite without a cancel and protects late fills after restart and price recovery", async () => {
+    const db = join(mkdtempSync(join(tmpdir(), "equity-remainder-")), "store.sqlite");
+    const f = fixture(night, "auto", undefined, db);
+    f.setPosition(0);
+    f.setPlacement(async (order) => order.intent.side === "buy" ? "open-buy" : `protect-${f.calls.placement}`);
+    const cancellations: string[] = [], unpinnedReads: string[] = [];
+    Object.assign(f.broker, {
+      quotes: async () => [],
+      cancelOrder: async (id: string) => { cancellations.push(id); },
+      orderState: async (id: string) => {
+        unpinnedReads.push(id);
+        return { status: "filled", filledQuantity: 2, averageFillPrice: 150 };
+      },
+      executeStop: async () => assert.fail("no stop was created"),
+    });
+    const parent = await f.gate.submit(purchase());
+    f.setWorkingIds(["open-buy"]);
+    f.setPrice(135);
+    await f.gate.tick();
+    const warning = f.store.getOrder(parent.id);
+    assert.equal(warning?.status, "submitted");
+    assert.equal(warning?.filledQuantity, 0);
+    assert.equal(warning?.extendedProtection?.remainingShares, 0);
+    assert.equal(warning?.extendedProtection?.state, "triggered");
+    assert.match(warning?.error ?? "", /buy remainder may still fill.*does not cancel it automatically/i);
+    assert.equal(f.calls.placement, 1);
+
+    const restarted = f.recreateGate();
+    const warningEvents = () => f.events.filter((event) => event.type === "order" && event.order.id === parent.id && event.order.error === warning?.error);
+    const beforeRecovery = warningEvents().length;
+    await restarted.recover();
+    await restarted.recover();
+    assert.equal(warningEvents().length, beforeRecovery + 1);
+    f.setPrice(140.10); // Above the trigger, but the floor still passes slippage checks.
+    f.setAccount("account-b");
+    f.setPosition(2);
+    f.setState("open-buy", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.filledQuantity, 0, "wrong-account state cannot create a fill");
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /verified order state unavailable.*buy remainder may still fill/i);
+    assert.equal(f.calls.placement, 1);
+
+    f.setAccount("account-a");
+    f.setState("open-buy", { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+    f.setPosition(1);
+    await Promise.all([restarted.tick(), restarted.tick()]);
+    const first = f.store.ordersSince(0).find((order) => order.brokerOrderId === "protect-2");
+    assert.ok(first, f.store.getOrder(parent.id)?.error ?? "first protective sale not found");
+    assert.deepEqual([first.intent.side, first.intent.quantity, first.intent.limitPrice], ["sell", 1, 140]);
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /buy remainder may still fill/i);
+    // Even absent the display verdict, the claimed child cannot take the
+    // legacy (unpinned) cancellation or order-state path.
+    f.store.updateOrder(first.id, { verdict: { approved: true, isExit: true, checks: [] } });
+    await assert.rejects(restarted.cancel(parent.id), /Cancel.*in Robinhood/);
+    await assert.rejects(restarted.cancel(first.id), /Cancel.*in Robinhood/);
+
+    f.setWorkingIds(["protect-2"]);
+    f.setState("open-buy", { status: "filled", filledQuantity: 2, averageFillPrice: 150 });
+    f.setPosition(2);
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.status, "filled");
+    assert.equal(f.store.getOrder(parent.id)?.error, undefined);
+    assert.equal(f.calls.placement, 2, "no overlapping sale while first child can still fill");
+
+    f.setState("protect-2", { status: "filled", filledQuantity: 1, averageFillPrice: 140 });
+    f.setWorkingIds([]);
+    f.setPosition(1);
+    await restarted.tick();
+    const second = f.store.ordersSince(0).find((order) => order.brokerOrderId === "protect-3");
+    assert.ok(second, f.store.getOrder(parent.id)?.error ?? "second protective sale not found");
+    assert.deepEqual([second.intent.side, second.intent.quantity, second.intent.limitPrice], ["sell", 1, 140]);
+    f.setState("protect-3", { status: "filled", filledQuantity: 1, averageFillPrice: 140 });
+    f.setPosition(0);
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "complete");
+    assert.equal(f.calls.placement, 3);
+    assert.deepEqual(cancellations, []);
+    assert.deepEqual(unpinnedReads, []);
   });
 
   it("keeps a cancelled buy reserved until a later same-account read and reopens obligations on a racing fill", async () => {
     const f = fixture();
     f.setPosition(0);
+    f.setPlacement(async (order) => order.intent.side === "buy" ? "broker-24h-1" : "late-fill-protection");
     const parent = await f.gate.submit(purchase());
     assert.equal(parent.status, "submitted");
+    f.setPrice(135);
+    f.setWorkingIds(["broker-24h-1"]);
+    await f.gate.tick();
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    f.setWorkingIds([]);
     f.setState("broker-24h-1", { status: "cancelled", filledQuantity: 0, averageFillPrice: undefined });
     await f.gate.tick();
-    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "awaiting_fill");
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /final fill quantity is not yet verified/i);
     assert.equal((await f.gate.submit(purchase())).status, "rejected_risk");
     const next = night + 6 * 60_000;
     f.setNow(next);
+    // A missing read or a working regression after a terminal observation
+    // cannot disarm the trigger or confirm that the cancellation settled.
+    f.setStateUnreadable("broker-24h-1", true);
+    const restarted = f.recreateGate();
+    await restarted.tick();
+    f.setStateUnreadable("broker-24h-1", false);
+    f.setState("broker-24h-1", { status: "submitted", filledQuantity: 0 });
+    await restarted.tick();
+    assert.equal(f.store.getOrder(parent.id)?.status, "cancelled");
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /final fill quantity is not yet verified/i);
+    assert.equal(f.store.managedEquity!.get(parent.id)?.terminalVerifiedAt, undefined);
+    assert.equal((await restarted.submit(purchase())).status, "rejected_risk");
     f.setState("broker-24h-1", { status: "cancelled", filledQuantity: 1, averageFillPrice: 150 });
     f.setPosition(1);
-    await f.recreateGate().tick();
+    f.setPrice(140.10);
+    await restarted.tick();
     assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.remainingShares, 1);
-    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "monitoring");
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered");
+    assert.match(f.store.getOrder(parent.id)?.error ?? "", /final fill quantity is not yet verified/i);
     assert.equal(f.store.managedEquity!.get(parent.id)?.terminalVerifiedAt, undefined);
-    assert.equal(f.calls.placement, 1);
+    assert.equal(f.calls.placement, 2);
+    assert.deepEqual(f.calls.tickets.at(-1)?.intent, { ...purchase(), side: "sell", limitPrice: 140, quantity: 1 });
+
+    f.setNow(next + 5 * 60_000);
+    f.setState("late-fill-protection", { status: "filled", filledQuantity: 1, averageFillPrice: 140 });
+    f.setPosition(0);
+    await restarted.tick();
+    assert.equal(f.store.managedEquity!.get(parent.id)?.terminalVerifiedAt, next + 5 * 60_000);
+    assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "complete");
+    assert.equal(f.store.getOrder(parent.id)?.error, undefined);
+  });
+
+  it("quarantines a latched working buy when its ID is missing or trading controls prohibit protection", async () => {
+    for (const barrier of ["missing-id", "kill", "off", "live-lock"] as const) {
+      const f = fixture();
+      f.setPosition(0);
+      const cancellations: string[] = [];
+      const installLegacyBroker = (broker: FakeBroker) => Object.assign(broker, {
+        quotes: async () => [],
+        cancelOrder: async (id: string) => { cancellations.push(id); },
+        orderState: async () => ({ status: "filled", filledQuantity: 2, averageFillPrice: 150 }),
+        executeStop: async () => assert.fail("no stop was created"),
+      });
+      installLegacyBroker(f.broker);
+      const parent = await f.gate.submit(purchase());
+      f.setWorkingIds(["broker-24h-1"]);
+      f.setPrice(135);
+      await f.gate.tick();
+      assert.equal(f.store.getOrder(parent.id)?.extendedProtection?.state, "triggered", barrier);
+
+      if (barrier === "missing-id") f.store.updateOrder(parent.id, { brokerOrderId: undefined });
+      if (barrier === "kill") f.store.patchSettings({ killSwitch: true });
+      if (barrier === "off") f.store.patchSettings({ mode: "off" });
+      const gate = barrier === "live-lock" ? f.readOnlyGate(installLegacyBroker) : f.recreateGate();
+      f.setPosition(1);
+      f.setState("broker-24h-1", { status: "partially_filled", filledQuantity: 1, averageFillPrice: 150 });
+      await Promise.all([gate.tick(), gate.tick()]);
+      const after = f.store.getOrder(parent.id);
+      assert.equal(after?.status, barrier === "missing-id" ? "submitted" : "partially_filled", barrier);
+      assert.equal(after?.extendedProtection?.remainingShares, barrier === "missing-id" ? 0 : 1, barrier);
+      assert.equal(after?.extendedProtection?.state, "triggered", barrier);
+      assert.match(after?.error ?? "", barrier === "missing-id" ? /verified order state unavailable.*buy remainder may still fill/i
+        : /paused by trading controls.*buy remainder may still fill/i, barrier);
+      await assert.rejects(gate.cancel(parent.id), /Cancel.*in Robinhood/);
+      assert.equal(f.calls.placement, 1, barrier);
+      assert.deepEqual(cancellations, [], barrier);
+    }
   });
 
   it("quarantines lost buy and protective sell responses across restart", async () => {

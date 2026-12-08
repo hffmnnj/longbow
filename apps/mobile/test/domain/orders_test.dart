@@ -436,7 +436,7 @@ void main() {
     expect(extendedProtectionDisplayLabel(triggered, nowMs: now), 'Triggered; sale not confirmed');
   });
 
-  test('orders_erroredMonitoringOrTriggeredReadsPausedUnconfirmed', () {
+  test('orders_parentWarningsRemainVisibleWithoutAssertingMonitoringPaused', () {
     const now = 1765000000000;
     const err = 'Managed risk denied the protective sale; protection unavailable.';
     ExtendedProtection protectionAt(ExtendedProtectionState state, {double remaining = 3}) =>
@@ -450,20 +450,21 @@ void main() {
     for (final state in [ExtendedProtectionState.monitoring, ExtendedProtectionState.triggered]) {
       final p = protectionAt(state);
       expect(extendedProtectionUnavailable(p, err), isTrue);
-      expect(extendedProtectionDisplayLabel(p, nowMs: now, parentError: err), 'Protection unconfirmed; monitoring paused');
+      expect(extendedProtectionDisplayLabel(p, nowMs: now, parentError: err), 'Protection status needs attention');
       final guidance = extendedProtectionDisplayGuidance(p, nowMs: now, parentError: err);
       expect(guidance, contains(err));
       expect(guidance, contains('check the position in Robinhood'));
+      expect(guidance, isNot(contains('monitoring paused')));
     }
-    // No shares left, a blank error, or another state keeps the ordinary label.
+    // A warning also matters without confirmed shares and after terminal state.
     final drained = protectionAt(ExtendedProtectionState.monitoring, remaining: 0);
-    expect(extendedProtectionUnavailable(drained, err), isFalse);
-    expect(extendedProtectionDisplayLabel(drained, nowMs: now, parentError: err), 'Best-effort local monitoring');
+    expect(extendedProtectionUnavailable(drained, err), isTrue);
+    expect(extendedProtectionDisplayGuidance(drained, nowMs: now, parentError: err), contains(err));
     final fresh = protectionAt(ExtendedProtectionState.monitoring);
     expect(extendedProtectionUnavailable(fresh, '  '), isFalse);
     expect(extendedProtectionDisplayLabel(fresh, nowMs: now, parentError: '  '), 'Best-effort local monitoring');
     final complete = protectionAt(ExtendedProtectionState.complete);
-    expect(extendedProtectionUnavailable(complete, err), isFalse);
+    expect(extendedProtectionUnavailable(complete, err), isTrue);
     // Pending orders keep their proposed-terms behavior, error or not.
     expect(extendedProtectionDisplayLabel(fresh, nowMs: now, pendingApproval: true, parentError: err), 'Proposed local protection');
   });

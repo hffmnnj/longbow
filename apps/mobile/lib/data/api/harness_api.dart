@@ -28,6 +28,21 @@ class ConnectResponse {
   final String url;
 }
 
+class CancelTriggeredBuyResult {
+  const CancelTriggeredBuyResult({required this.order, required this.outcome});
+
+  factory CancelTriggeredBuyResult.fromJson(Map<String, dynamic> json) {
+    final outcome = json['outcome'];
+    if (outcome is! String || !const {'requested', 'unconfirmed', 'already_requested'}.contains(outcome) || json['order'] is! Map<String, dynamic>) {
+      throw const ApiError(200, 'Unrecognized cancellation response; check Robinhood before trying again');
+    }
+    return CancelTriggeredBuyResult(order: OrderRecord.fromJson(json['order'] as Map<String, dynamic>), outcome: outcome);
+  }
+
+  final OrderRecord order;
+  final String outcome;
+}
+
 /// Result of POST /api/push/test: how many native pushes were sent and pruned.
 class PushTestResult {
   const PushTestResult({required this.sent, required this.removed});
@@ -58,6 +73,7 @@ abstract class HarnessApi {
   Future<OrderRecord?> approve(String id);
   Future<OrderRecord?> reject(String id, [String? reason]);
   Future<OrderRecord?> reconcileEquity(String id, String brokerOrderId);
+  Future<CancelTriggeredBuyResult> cancelTriggeredBuy(String id, String confirmationId);
   Future<Settings> settings();
   Future<Settings?> patchSettings(SettingsPatch patch);
   Future<ConnectResponse> connectUrl();
@@ -284,6 +300,12 @@ class HttpHarnessApi implements HarnessApi {
         body: {'brokerOrderId': brokerOrderId, 'confirmed': true},
         parse: (json) => _maybeObj(json, OrderRecord.fromJson),
       );
+
+  @override
+  Future<CancelTriggeredBuyResult> cancelTriggeredBuy(String id, String confirmationId) =>
+      _mutate('POST', '/api/orders/${Uri.encodeComponent(id)}/cancel-triggered-buy',
+        body: {'confirmed': true, 'confirmationId': confirmationId},
+        parse: (json) => CancelTriggeredBuyResult.fromJson(_obj(json)));
 
   @override
   Future<Settings> settings() => _get(

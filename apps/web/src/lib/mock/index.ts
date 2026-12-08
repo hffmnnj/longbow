@@ -112,6 +112,11 @@ export function createMockApi(): Api {
       emit({ type: "order", order: next });
       return next;
     },
+    cancelTriggeredBuy: async (id) => {
+      const order = orders.find((x) => x.id === id);
+      if (!order) throw new Error("Order not found on the mock server");
+      return { order, outcome: "requested" as const };
+    },
     reject: async (id) => {
       const o = orders.find((x) => x.id === id);
       if (!o) return;

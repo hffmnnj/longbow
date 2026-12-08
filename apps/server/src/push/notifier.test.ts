@@ -454,7 +454,7 @@ describe("push notifier", () => {
     assert.equal(push.payloads.length, 1);
     const alert = push.payloads[0];
     assert.ok(alert);
-    assert.equal(alert.title, "Equity protection degraded");
+    assert.equal(alert.title, "Equity protection needs attention");
     assert.equal(alert.tag, "order-o-prot-filled-protection-1");
     assert.equal(alert.url, "/?order=o-prot-filled");
     assert.match(alert.body, /NVDA/);
@@ -482,6 +482,25 @@ describe("push notifier", () => {
     assert.equal(push.payloads.length, 2);
     assert.equal(push.payloads[1]?.tag, "order-o-prot-filled-protection-2");
     assert.match(push.payloads[1]?.body ?? "", /contingent protection may be inactive/);
+  });
+
+  it("asks for a decision once when a triggered buy can still fill even before the first fill", async () => {
+    const triggered = managedParentRecord({
+      id: "o-unfilled-triggered",
+      status: "submitted",
+      filledQuantity: 0,
+      error: "The buy remainder may still fill.",
+      extendedProtection: { state: "triggered", triggerPrice: 140, limitFloor: 140, remainingShares: 0, checkedAt: NOW },
+    });
+    bus.publish({ type: "order", order: triggered, simRunId: "sim-1" });
+    bus.publish({ type: "order", order: triggered });
+    bus.publish({ type: "order", order: triggered });
+    await flush();
+    assert.equal(push.payloads.length, 1);
+    assert.equal(push.payloads[0]?.title, "Triggered buy still working");
+    assert.equal(push.payloads[0]?.url, "/?order=o-unfilled-triggered");
+    assert.match(push.payloads[0]?.body ?? "", /decide whether to request cancellation/);
+    assert.match(push.payloads[0]?.body ?? "", /not a confirmed cancellation/);
   });
 
   it("pages partial, monitoring and triggered managed degradations carrying unavailable or risk-denied errors", async () => {
@@ -530,7 +549,7 @@ describe("push notifier", () => {
       "order-o-prot-risk-protection-1",
       "order-o-prot-new-error-protection-1",
     ]);
-    for (const payload of push.payloads) assert.equal(payload.title, "Equity protection degraded");
+    for (const payload of push.payloads) assert.equal(payload.title, "Equity protection needs attention");
     assert.match(push.payloads[0]?.body ?? "", /1 share remaining/);
     assert.match(push.payloads[1]?.body ?? "", /3 shares remaining/);
     assert.match(push.payloads[1]?.body ?? "", /contingent protection may be inactive/);
@@ -628,7 +647,7 @@ describe("push notifier", () => {
     bus2.publish({ type: "order", order: degraded });
     await flush();
     assert.equal(push2.payloads.length, 1);
-    assert.equal(push2.payloads[0]?.title, "Equity protection degraded");
+    assert.equal(push2.payloads[0]?.title, "Equity protection needs attention");
     assert.equal(push2.payloads[0]?.tag, "order-o-prot-startup-protection-1");
     stop();
   });

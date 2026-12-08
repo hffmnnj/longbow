@@ -48,6 +48,8 @@ export interface EventHandlers {
   onClose(): void;
 }
 
+export type CancelTriggeredBuyResult = { order: OrderRecord; outcome: "requested" | "unconfirmed" | "already_requested" };
+
 export interface Api {
   status(): Promise<StatusResponse>;
   messages(limit?: number): Promise<ChatMessage[]>;
@@ -58,6 +60,7 @@ export interface Api {
   approve(id: string): Promise<OrderRecord | void>;
   reject(id: string, reason?: string): Promise<OrderRecord | void>;
   reconcileEquity(id: string, brokerOrderId: string): Promise<OrderRecord>;
+  cancelTriggeredBuy(id: string, confirmationId: string): Promise<CancelTriggeredBuyResult>;
   settings(): Promise<Settings>;
   patchSettings(patch: SettingsPatch): Promise<Settings | void>;
   connectUrl(): Promise<ConnectResponse>;
@@ -186,6 +189,8 @@ export const realApi: Api = {
     request("POST", `/api/orders/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
   reconcileEquity: (id, brokerOrderId) =>
     request("POST", `/api/orders/${encodeURIComponent(id)}/reconcile-equity`, { brokerOrderId, confirmed: true }),
+  cancelTriggeredBuy: (id, confirmationId) =>
+    request("POST", `/api/orders/${encodeURIComponent(id)}/cancel-triggered-buy`, { confirmed: true, confirmationId }),
   settings: () => request("GET", "/api/settings"),
   patchSettings: (patch) => request("PATCH", "/api/settings", patch),
   connectUrl: () => request("GET", "/api/robinhood/connect"),

@@ -31,6 +31,7 @@ import type {
   SkillLibrary,
   Store,
 } from "../ports.ts";
+import { BUY_CANCEL_CONFIRMATION_ID, TriggeredBuyCancelError } from "../ports.ts";
 import type { CyclePoint } from "../scheduler/cycles.ts";
 import type { SystemOneClient } from "../systemone/client.ts";
 import { apkPath, readRelease, regularApk } from "../releases/store.ts";
@@ -284,6 +285,23 @@ export function createApp(deps: AppDeps): Hono {
       return c.json(await deps.gate.reconcileEquity(c.req.param("id"), parsed.data.brokerOrderId));
     } catch {
       return c.json({ error: "Could not verify the exact original Robinhood order. It remains quarantined; do not resubmit." }, 409);
+    }
+  });
+
+  app.post("/api/orders/:id/cancel-triggered-buy", async (c) => {
+    const id = c.req.param("id");
+    const body: unknown = await c.req.json().catch(() => undefined);
+    if (!BUY_CANCEL_CONFIRMATION_ID.test(id) || !body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).length !== 2 || !("confirmed" in body) || body.confirmed !== true ||
+        !("confirmationId" in body) || typeof body.confirmationId !== "string" || !BUY_CANCEL_CONFIRMATION_ID.test(body.confirmationId)) {
+      return c.json({ error: "Confirm this exact buy cancellation with a new confirmation ID." }, 400);
+    }
+    if (!deps.gate.cancelTriggeredBuy) return c.json({ error: "Managed buy cancellation is unavailable." }, 503);
+    try {
+      return c.json(await deps.gate.cancelTriggeredBuy(id, body.confirmationId.toLowerCase()));
+    } catch (error) {
+      if (error instanceof TriggeredBuyCancelError) return c.json({ error: error.message }, error.status);
+      throw error;
     }
   });
 

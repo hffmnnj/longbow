@@ -22,6 +22,7 @@ import type {
   OrderGate,
   Store,
 } from "../ports.ts";
+import { TriggeredBuyCancelError } from "../ports.ts";
 
 const NOW = new Date("2026-10-26T14:00:00Z").getTime();
 const clock: Clock = { now: () => NOW };
@@ -627,6 +628,53 @@ describe("app routes", () => {
   let d: ReturnType<typeof deps>;
   beforeEach(() => {
     d = deps();
+  });
+
+  it("requires an exact cancel confirmation inside the peer and CSRF boundary and preserves all outcomes", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const confirmationId = "22222222-2222-4222-8222-22222222222a";
+    const calls: string[][] = [];
+    const order = { ...orderRecord, id, status: "submitted" as const };
+    let result: "requested" | "unconfirmed" | "already_requested" | 409 | 503 = "requested";
+    const gate: OrderGate = { ...d.gate, async cancelTriggeredBuy(id, confirmation) {
+      calls.push([id, confirmation]);
+      if (typeof result === "number") throw new TriggeredBuyCancelError(result, "No cancellation request sent.");
+      return { order, outcome: result };
+    } };
+    const app = createApp({ ...d, gate });
+    const req = (body: unknown, { pathId = id, headers = CSRF, address = "127.0.0.1" }: {
+      pathId?: string; headers?: Record<string, string>; address?: string;
+    } = {}) => app.request(`/api/orders/${pathId}/cancel-triggered-buy`, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
+    }, { incoming: { socket: { remoteAddress: address } } });
+    const confirmation = { confirmed: true, confirmationId: confirmationId.toUpperCase() };
+    assert.equal((await req(confirmation, { headers: {} })).status, 403);
+    assert.equal((await req(confirmation, { headers: { ...CSRF, Origin: "https://not-allowed.example" } })).status, 403);
+    assert.equal((await req(confirmation, { address: "192.168.1.44" })).status, 403);
+    assert.equal((await req(confirmation, { pathId: "invalid" })).status, 400);
+    for (const invalid of [undefined, { confirmed: true }, { confirmed: false, confirmationId },
+      { confirmed: "true", confirmationId }, { confirmed: true, confirmationId: "bad" }, { ...confirmation, order_id: id }]) {
+      assert.equal((await req(invalid)).status, 400);
+    }
+    assert.deepEqual(calls, []);
+    for (const next of ["requested", "unconfirmed", "already_requested"] as const) {
+      result = next;
+      const response = await req(confirmation, { address: "100.64.1.23" });
+      assert.equal(response.status, 200);
+      const body = await response.json() as { order: OrderRecord; outcome: string };
+      assert.equal(body.outcome, next);
+      assert.equal(body.order.status, "submitted", "transport outcomes cannot imply cancellation");
+      assert.equal(body.order.id, id);
+    }
+    for (const status of [409, 503] as const) {
+      result = status;
+      assert.equal((await req(confirmation)).status, status);
+    }
+    assert.deepEqual(calls, Array.from({ length: 5 }, () => [id, confirmationId]));
+    const unavailable = createApp(d);
+    assert.equal((await unavailable.request(`/api/orders/${id}/cancel-triggered-buy`, {
+      method: "POST", headers: { ...CSRF, "content-type": "application/json" }, body: JSON.stringify(confirmation),
+    })).status, 503);
   });
 
   it("requires CSRF and explicit exact-ID attestation for read-only equity reconciliation", async () => {
