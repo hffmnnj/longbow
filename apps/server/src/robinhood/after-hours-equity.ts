@@ -223,8 +223,19 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
         let conservativeEquity = cash - deposits + snapshot.positions.filter((p) => isCryptoSymbol(p.symbol)).reduce((sum, p) => sum + p.marketValue, 0);
         for (let i = 0; i < positions.length; i++) {
           const p = positions[i]!;
-          const { quote: heldBook } = executionQuote(bookData[Math.floor(i / 20)]!, p.symbol, session, clock.now());
           if (p.quantity < 0) throw new BrokerMappingError("Cannot value an unsupported short equity position.");
+          let heldBook: Quote;
+          try {
+            ({ quote: heldBook } = executionQuote(bookData[Math.floor(i / 20)]!, p.symbol, session, clock.now()));
+          } catch {
+            // A held name with no fresh overnight book (e.g. UNP) must not
+            // poison facts for every other symbol: value it at the snapshot
+            // mark, exactly as between regular snapshot refreshes. Settled
+            // cash above remains the hard purchase bound; the entry symbol's
+            // own book below stays strictly fresh-gated.
+            conservativeEquity += p.marketValue;
+            continue;
+          }
           const upper = heldBook.ask * p.quantity;
           conservativeEquity += heldBook.bid * p.quantity;
           p.marketValue = upper;

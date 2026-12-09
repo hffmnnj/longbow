@@ -180,8 +180,14 @@ test("a managed buy uses only bounded settled cash and a current held-equity boo
   assert.equal(facts.snapshot.settledCash, 14);
   assert.equal(facts.snapshot.positions[0]?.marketValue, 501.26 * 4.5);
   assert.equal(facts.snapshot.equity, 15 + 501.24 * 4.5);
+  // A held name whose overnight book goes stale (live UNP shape) must not
+  // poison facts for every entry: it keeps its snapshot mark, settled cash
+  // stays the hard bound, and the entry book remains strictly fresh-gated.
   f.setHeldBook("2026-12-07T02:28:00Z");
-  await assert.rejects(f.adapter.facts("SPY", session, undefined, "entry"), /fresh venue-timestamped bid and ask/);
+  const staleHeld = await f.adapter.facts("SPY", session, undefined, "entry");
+  assert.equal(staleHeld.snapshot.settledCash, 14);
+  assert.equal(staleHeld.snapshot.positions[0]?.marketValue, 501.25 * 4.5);
+  assert.equal(staleHeld.snapshot.equity, 15 + 501.25 * 4.5);
 });
 
 test("explicit reconciliation also requires authoritative creation time for the supplied broker ID", async () => {
