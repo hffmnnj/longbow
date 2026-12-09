@@ -902,6 +902,17 @@ describe("24 Hour Market reducing-sale gate", () => {
     assert.equal(refused.status, "rejected_risk");
     assert.match(refused.verdict.checks[0]?.detail ?? "", /flat symbol/);
     assert.equal(overlap.calls.placement, 0);
+
+    // The reservation must bind: settled cash exactly covers the $300 buy, so
+    // reserving the $0.55 DRIP notional is what tips it into refusal.
+    const tight = fixture(night, "approve");
+    tight.setPosition(0);
+    tight.setSettledCash(300);
+    tight.setWorkingIds(["drip-unp"]);
+    tight.setWorkingBuys([{ symbol: "UNP", quantity: 0.001837, price: 299.27 }]);
+    const refusedCash = await tight.gate.submit(purchase());
+    assert.equal(refusedCash.status, "rejected_risk");
+    assert.equal(tight.calls.placement, 0);
   });
 
   it("counts a Sunday-night entry against Monday across midnight and the regular open", async () => {
