@@ -178,6 +178,8 @@ describe("trader prompt sections", () => {
     assert.match(text, /whole-share limits only outside regular hours/);
     assert.match(text, /never by itself a reason to defer an owner order/);
     assert.match(text, /say that exact blocker in one line and keep the order pending/);
+    assert.match(text, /binds its best-effort protection plan \(trigger and floor at the ticket's invalidation price\)/);
+    assert.match(text, /never defer an off-hours owner buy over protection authorization/);
   });
 
   it("owner_directed_options_skip_the_discretionary_vetoes_and_spend_the_quoted_budget", async () => {
