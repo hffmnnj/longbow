@@ -28,7 +28,7 @@ import { openStore } from "../db/store.ts";
 import { BrokerMappingError, FractionalPreflightError, PlacementQuoteUnavailableError, fractionalExecution } from "../robinhood/mapping.ts";
 import type { Broker, Clock, Logger, MarketData, Store } from "../ports.ts";
 import type { SectorDirectory } from "../market/sectors.ts";
-import type { AfterHoursEquityAdapter } from "../robinhood/after-hours-equity.ts";
+import type { AfterHoursEquityAdapter, EquityExecutionFacts } from "../robinhood/after-hours-equity.ts";
 import { BUY_UNCONFIRMED, SELL_UNCONFIRMED } from "./managed-equity.ts";
 
 const NOW = Date.UTC(2026, 10, 2, 15, 5, 0);
@@ -278,6 +278,7 @@ describe("24 Hour Market reducing-sale gate", () => {
     let settledCash = 50_000;
     let equity = 100_000;
     let workingEquityIds: string[] = [];
+    let workingBuyCommitments: EquityExecutionFacts["workingBuyCommitments"];
     let changedEquityIds: string[] = [];
     const byBrokerId = new Map<string, typeof brokerState>();
     const unreadableIds = new Set<string>();
@@ -289,7 +290,8 @@ describe("24 Hour Market reducing-sale gate", () => {
     const adapter: AfterHoursEquityAdapter = {
       cancelTriggeredBuy: (...args) => cancelBuy(...args),
       async facts(symbol) {
-        return { accountPin, observedFrom: now, lastTradeAt: quoteTime(), workingEquityIds, changedEquityIds,
+        return { accountPin, observedFrom: now, lastTradeAt: quoteTime(), workingEquityIds,
+          ...(workingBuyCommitments === undefined ? {} : { workingBuyCommitments }), changedEquityIds,
           quote: { symbol, at: quoteTime(), last: price, bid: price - spread / 2, ask: price + spread / 2 },
           snapshot: { ...baseSnapshot(), equity, settledCash, positions: quantity > 0 ?
             [{ ...baseSnapshot().positions[0]!, quantity, sharesAvailableForSells: available }] : [] } };
@@ -343,6 +345,7 @@ describe("24 Hour Market reducing-sale gate", () => {
       setSettledCash: (value: number) => { settledCash = value; },
       setEquity: (value: number) => { equity = value; },
       setWorkingIds: (value: string[]) => { workingEquityIds = value; },
+      setWorkingBuys: (value: NonNullable<EquityExecutionFacts["workingBuyCommitments"]>) => { workingBuyCommitments = value; },
       setChangedIds: (value: string[]) => { changedEquityIds = value; },
       setState: (id: string, value: typeof brokerState) => { byBrokerId.set(id, value); },
       setStateUnreadable: (id: string, value: boolean) => { if (value) unreadableIds.add(id); else unreadableIds.delete(id); },
@@ -880,6 +883,36 @@ describe("24 Hour Market reducing-sale gate", () => {
     assert.equal(rejected.status, "rejected_risk");
     assert.equal(rejected.verdict.checks.find((c) => c.rule === "notional_cap")?.ok, false);
     assert.equal(cash.calls.placement, 0);
+  });
+
+  it("reserves cash for another symbol's working broker buy instead of refusing every overnight entry", async () => {
+    const drip = fixture(night, "approve");
+    drip.setPosition(0);
+    drip.setWorkingIds(["drip-unp"]);
+    drip.setWorkingBuys([{ symbol: "UNP", quantity: 0.001837, price: 299.27 }]);
+    const pending = await drip.gate.submit(purchase());
+    assert.equal(pending.status, "pending_approval", JSON.stringify(pending.verdict.checks.filter((c) => !c.ok)));
+    assert.equal(drip.calls.placement, 0);
+
+    const overlap = fixture(night, "approve");
+    overlap.setPosition(0);
+    overlap.setWorkingIds(["working-aapl"]);
+    overlap.setWorkingBuys([{ symbol: "AAPL", quantity: 1, price: 150 }]);
+    const refused = await overlap.gate.submit(purchase());
+    assert.equal(refused.status, "rejected_risk");
+    assert.match(refused.verdict.checks[0]?.detail ?? "", /flat symbol/);
+    assert.equal(overlap.calls.placement, 0);
+
+    // The reservation must bind: settled cash exactly covers the $300 buy, so
+    // reserving the $0.55 DRIP notional is what tips it into refusal.
+    const tight = fixture(night, "approve");
+    tight.setPosition(0);
+    tight.setSettledCash(300);
+    tight.setWorkingIds(["drip-unp"]);
+    tight.setWorkingBuys([{ symbol: "UNP", quantity: 0.001837, price: 299.27 }]);
+    const refusedCash = await tight.gate.submit(purchase());
+    assert.equal(refusedCash.status, "rejected_risk");
+    assert.equal(tight.calls.placement, 0);
   });
 
   it("counts a Sunday-night entry against Monday across midnight and the regular open", async () => {

@@ -16,6 +16,8 @@ export interface EquityExecutionFacts {
   quote: Quote;
   snapshot: AccountSnapshot;
   workingEquityIds?: string[];
+  /** Working broker buys (symbol/qty/price) so entry risk can reserve their cash instead of refusing any entry while one exists (e.g. a Robinhood DRIP micro-buy). */
+  workingBuyCommitments?: Array<{ symbol: string; quantity: number; price: number }>;
   changedEquityIds?: string[];
 }
 
@@ -181,6 +183,7 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
         throw new BrokerMappingError("Exact-symbol 24 Hour Market eligibility is not confirmed for the dedicated account.");
       }
       let workingEquityIds: string[] | undefined;
+      let workingBuyCommitments: EquityExecutionFacts["workingBuyCommitments"];
       let changedEquityIds: string[] | undefined;
       if (managed) {
         // A populated advanced-order shape has not been verified. Never infer
@@ -196,6 +199,9 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
               typeof row.id !== "string" || !row.id) throw new BrokerMappingError("Unknown working equity order shape.");
           return row.id;
         });
+        workingBuyCommitments = working.orders.map(record).filter((row) => row.side === "buy").map((row) => ({
+          symbol: row.symbol as string, quantity: numeric(row, "quantity"), price: numeric(row, "price"),
+        }));
         if (managed === "protection") {
           if (!changed || !Array.isArray(changed.orders) || changed.next != null && changed.next !== "" ||
               changed.next_cursor != null && changed.next_cursor !== "") {
@@ -246,6 +252,7 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
       }
       return { accountPin: pin, observedFrom, snapshot, ...executionQuote(quote, symbol, session, clock.now()),
         ...(workingEquityIds === undefined ? {} : { workingEquityIds }),
+        ...(workingBuyCommitments === undefined ? {} : { workingBuyCommitments }),
         ...(changedEquityIds === undefined ? {} : { changedEquityIds }) };
     },
     async review(order, accountPin, route = "all_day_hours") {

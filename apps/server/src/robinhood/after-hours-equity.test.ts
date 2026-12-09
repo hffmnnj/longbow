@@ -30,6 +30,7 @@ function fixture() {
   let eligibility: Record<string, unknown> = { symbol: "SPY", state: "active", tradeable: true, all_day_tradability: "tradable" };
   let heldBidAt = "2026-12-07T02:29:58Z";
   let differentHolding = false;
+  let workingOpen: unknown[] = [];
   let review: Record<string, unknown> = { customer_approval_required: false, order_checks: [] };
   let beforeCancelVerification = () => {};
   let afterOrderRead = () => {};
@@ -67,7 +68,7 @@ function fixture() {
         case "review_equity_order": return review;
         case "get_equity_orders":
           afterOrderRead();
-          return { orders: args.state_group === "open" ? [] : [brokerOrder] };
+          return { orders: args.state_group === "open" ? workingOpen : [brokerOrder] };
         case "get_advanced_orders": return { advanced_orders: [] };
         default: throw new Error("Unexpected call in the read-only broker fixture");
       }
@@ -95,6 +96,7 @@ function fixture() {
     removeCancelTool: () => { tools.pop(); },
     changeAccount: () => { account = "synthetic-different-account"; },
     setHeldBook: (value: string) => { differentHolding = true; heldBidAt = value; },
+    setWorkingOpen: (rows: unknown[]) => { workingOpen = rows; },
   };
 }
 
@@ -188,6 +190,15 @@ test("a managed buy uses only bounded settled cash and a current held-equity boo
   assert.equal(staleHeld.snapshot.settledCash, 14);
   assert.equal(staleHeld.snapshot.positions[0]?.marketValue, 501.25 * 4.5);
   assert.equal(staleHeld.snapshot.equity, 15 + 501.25 * 4.5);
+});
+
+test("facts reports working broker buys as cash commitments for entry risk", async () => {
+  const f = fixture();
+  f.setWorkingOpen([{ id: "drip-unp", symbol: "UNP", side: "buy", type: "limit", quantity: "0.001837", price: "299.27" },
+    { id: "sell-1", symbol: "SPY", side: "sell", type: "limit", quantity: "2", price: "501.25" }]);
+  const facts = await f.adapter.facts("SPY", session, undefined, "entry");
+  assert.deepEqual(facts.workingEquityIds, ["drip-unp", "sell-1"]);
+  assert.deepEqual(facts.workingBuyCommitments, [{ symbol: "UNP", quantity: 0.001837, price: 299.27 }]);
 });
 
 test("explicit reconciliation also requires authoritative creation time for the supplied broker ID", async () => {
