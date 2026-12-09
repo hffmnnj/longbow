@@ -40,6 +40,14 @@ function refused(detail: string, rule = SESSION_RULE): RiskVerdict {
     ...(rule === SESSION_RULE ? [] : [{ rule, ok: false, detail }]),
   ] };
 }
+
+/** Authored mapping messages are fixed strings (safe to log verbatim); anything else is logged by name only. */
+function mappingDetail(error: unknown): { name?: string; detail?: string } {
+  if (!(error instanceof Error)) return {};
+  return error.name === "BrokerMappingError"
+    ? { name: error.name, detail: error.message.slice(0, 240) }
+    : { name: error.name };
+}
 const guardSettings = (s: Settings) => JSON.stringify([s.mode, s.killSwitch, s.drawdownHalted, s.risk, s.systemOne]);
 const exactPrice = (price: number) => price > 0 && Number.isFinite(price) && Number(price.toFixed(price >= 1 ? 2 : 4)) === price;
 const ticketOf = ({ symbol, side, quantity, limitPrice, orderType, timeInForce }: OrderIntent): ManagedEquityClaim["ticket"] =>
@@ -305,7 +313,8 @@ export function createManagedEquity(deps: Deps) {
       const placement = await dispatch({ order: ready, pin, window, facts, reviewed, reviewBegan: began,
         recheck: () => entryRisk(order.intent, window, facts, finalInputs, order.id, ownerDirected).approved });
       return placement;
-    } catch {
+    } catch (error) {
+      deps.log.warn("managed placement recheck failed", { orderId: order.id, ...mappingDetail(error) });
       const current = store.getOrder(order.id);
       const claim = ledger?.get(order.id);
       if (current && claim && current.status === "triggering") return unconfirmed(current, claim);
@@ -332,7 +341,10 @@ export function createManagedEquity(deps: Deps) {
           verdict = { ...verdict, checks: [...verdict.checks, { rule: "market_hours_24h_owner", ok: true,
             detail: "owner order: protection trigger and floor at the invalidation price are bound to this ticket; placement waits for the owner's tap." }] };
         }
-      } catch { verdict = refused("Fresh broker account, eligibility, settled cash or overlapping order facts unavailable."); }
+      } catch (error) {
+        deps.log.warn("managed submit facts unavailable", { symbol: intent.symbol, ...mappingDetail(error) });
+        verdict = refused("Fresh broker account, eligibility, settled cash or overlapping order facts unavailable.");
+      }
     }
     const order = store.addOrder({ createdAt, updatedAt: clock.now(),
       ...(ownerMessageId === undefined ? {} : { ownerMessageId }), ...(cycleId === undefined ? {} : { cycleId }),
