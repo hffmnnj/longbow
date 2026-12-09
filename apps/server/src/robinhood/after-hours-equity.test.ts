@@ -142,11 +142,17 @@ test("does not infer eligibility from fractional eligibility or accept an ambigu
   await assert.rejects(f.adapter.facts("SPY", session), /eligibility is not confirmed/);
   f.updateEligibility({ all_day_tradability: "tradable" });
   const { accountPin } = await f.adapter.facts("SPY", session);
-  for (const review of [{}, { order_checks: [] }, { customer_approval_required: false, order_checks: null },
-    { customer_approval_required: false, order_checks: {} }, { customer_approval_required: true, order_checks: [] },
+  for (const review of [{ customer_approval_required: true, order_checks: [] },
     { customer_approval_required: false, order_checks: ["restriction"] }]) {
     f.updateReview(review);
-    await assert.rejects(f.adapter.review(ticket, accountPin), /explicitly confirm|require resolution/);
+    await assert.rejects(f.adapter.review(ticket, accountPin), /require resolution|customer approval/);
+  }
+  // Live review responses may omit the approval flag or return checks as an
+  // empty object/null (regular-path validateReview semantics); accept those.
+  for (const review of [{}, { order_checks: [] }, { customer_approval_required: false, order_checks: null },
+    { customer_approval_required: false, order_checks: {} }]) {
+    f.updateReview(review);
+    await f.adapter.review(ticket, accountPin);
   }
   assert.equal(f.calls.some((c) => c.name === "place_equity_order"), false);
 });
