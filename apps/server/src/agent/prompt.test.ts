@@ -153,6 +153,7 @@ describe("trader prompt sections", () => {
     assert.match(text, /Verified breaking news or a catalyst/);
     assert.match(text, /the gate still decides/);
     assert.match(text, /journal, notes and reports stay plain/);
+    assert.match(text, /never the whole account on one idea/);
     assert.match(text, /In conviction mode \(see Mandate\) chat may go blunt and punchy; the journal never does/);
   });
 

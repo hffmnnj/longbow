@@ -96,8 +96,10 @@ export function evaluateLongOption(ticket: LongOptionTicket, facts: LongOptionRi
   check("options_entry_session", market.now >= market.nextOpen + risk.noTradeOpenMinutes * 60_000 &&
     market.now < market.nextClose - risk.noTradeCloseMinutes * 60_000, "Existing entry time buffers apply.");
   const spreadBps = (quote.askCents - quote.bidCents) * 20_000 / (quote.askCents + quote.bidCents);
-  check("options_entry_spread", quoteOk && spreadBps <= risk.maxSpreadBps,
-    "The quoted option spread must fit the existing configured risk limit.");
+  check("options_entry_spread", ownerBudgetCents !== undefined || (quoteOk && spreadBps <= risk.maxSpreadBps),
+    ownerBudgetCents !== undefined
+      ? "owner order: waived; the owner's quoted premium budget and limit price govern execution cost."
+      : "The quoted option spread must fit the existing configured risk limit.");
   check("options_entry_limit", quoteOk && ticket.limitCents <= quote.askCents && ticket.contracts <= quote.askSize,
     "An opening limit must not exceed the verified ask; displayed ask size must cover this count.");
   return { isExit, approved: checks.every((c) => c.ok), checks, maxQuantity };
