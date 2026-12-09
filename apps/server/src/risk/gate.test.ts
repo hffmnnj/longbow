@@ -1444,6 +1444,44 @@ describe("long options in the shared order gate", () => {
     assert.equal(f.broker.placeCalls, 0);
   });
 
+  it("an owner-quoted premium budget governs a directed XSP order above the per-trade risk cap", async () => {
+    const xspIntent = (): OrderIntent => {
+      const base = optionIntent();
+      return { ...base, symbol: "XSP", longOption: { ...base.longOption!, symbol: "XSP" } };
+    };
+    const broker = {
+      xspOpenOnly: true,
+      facts: async (...args: Parameters<typeof optionFacts>) => ({
+        ...await optionFacts(...args),
+        equityCents: 200_000, settledUnreservedCashCents: 100_000,
+      }),
+      review: async () => assert.fail("owner-directed ticket waits for the tap"),
+      reconcile: async () => undefined, cancel: async () => {},
+    };
+    const directed = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id: "owner-opts", at: NOW - 1000, text: "$200 in options" }] });
+    directed.store.settings.risk.maxSpreadBps = 100;
+    const order = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
+    assert.equal(order.status, "pending_approval", JSON.stringify(order.verdict));
+    assert.equal(order.verdict.checks.find((c) => c.rule === "options_premium_at_risk")?.ok, true);
+    assert.deepEqual(order.verdict.checks.find((c) => c.rule === "options_owner_budget"),
+      { rule: "options_owner_budget", ok: true, detail: "The all-in premium plus fees must fit the budget the owner quoted in their instruction." });
+    assert.match(order.verdict.checks.find((c) => c.rule === "options_ev_after_costs")?.detail ?? "", /owner order: waived/);
+    assert.equal(directed.broker.placeCalls, 0);
+
+    const noAmount = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id: "owner-opts-2", at: NOW - 1000, text: "get options now today please" }] });
+    noAmount.store.settings.risk.maxSpreadBps = 100;
+    const refused = await noAmount.gate.submit({ ...xspIntent(), ownerInstruction: "get options now today please" });
+    assert.equal(refused.status, "rejected_risk");
+    assert.equal(refused.verdict.checks.find((c) => c.rule === "options_premium_at_risk")?.ok, false);
+    assert.equal(refused.verdict.checks.some((c) => c.rule === "options_owner_budget"), false);
+
+    const discretionary = setup({ mode: "auto", optionBroker: broker });
+    discretionary.store.settings.risk.maxSpreadBps = 100;
+    const ownOrder = await discretionary.gate.submit(xspIntent());
+    assert.equal(ownOrder.status, "rejected_risk");
+    assert.equal(ownOrder.verdict.checks.find((c) => c.rule === "options_premium_at_risk")?.ok, false);
+  });
+
   it("auto still waits for an owner tap and a kill switch during review prevents the first send", async () => {
     const f = setup({ mode: "auto", optionBroker: {
       facts: optionFacts,

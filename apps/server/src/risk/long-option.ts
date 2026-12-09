@@ -27,6 +27,13 @@ export interface LongOptionRiskInputs {
   exerciseRiskControlled: boolean;
   /** The XSP route must establish both broker and locally reconciled capacity. */
   xspCapacity?: boolean;
+  /**
+   * All-in premium budget (cents, premium plus fees) quoted by the owner in
+   * their own instruction. When present it replaces the per-trade risk
+   * allowance as the loss bound; settled cash and the order-notional cap
+   * still bound the trade. Set only by the gate from a matched owner message.
+   */
+  ownerPremiumBudgetCents?: number;
 }
 
 const whole = (n: number): boolean => Number.isSafeInteger(n) && n >= 0;
@@ -64,11 +71,21 @@ export function evaluateLongOption(ticket: LongOptionTicket, facts: LongOptionRi
   const costPerContract = legPremium + fee;
   const cashAndFeeKnown = whole(facts.settledUnreservedCashCents) && whole(facts.equityCents) && facts.equityCents > 0 &&
     whole(fee) && whole(costPerContract) && costPerContract > 0;
+  const ownerBudgetCents = facts.ownerPremiumBudgetCents;
+  const lossBoundCents = ownerBudgetCents !== undefined && whole(ownerBudgetCents) && ownerBudgetCents > 0
+    ? ownerBudgetCents
+    : maxRiskCents;
   const maxQuantity = cashAndFeeKnown
-    ? Math.floor(Math.min(facts.settledUnreservedCashCents, maxRiskCents, maxNotionalCents) / costPerContract)
+    ? Math.floor(Math.min(facts.settledUnreservedCashCents, lossBoundCents, maxNotionalCents) / costPerContract)
     : 0;
   check("options_premium_at_risk", cashAndFeeKnown && maxQuantity >= ticket.contracts,
-    "One or more whole contracts must fit settled unreserved cash, order notional and loss limits at the full premium plus fees.");
+    ownerBudgetCents !== undefined
+      ? "One or more whole contracts must fit settled unreserved cash, the owner's quoted premium budget and order notional at the full premium plus fees."
+      : "One or more whole contracts must fit settled unreserved cash, order notional and loss limits at the full premium plus fees.");
+  if (ownerBudgetCents !== undefined) {
+    check("options_owner_budget", whole(ownerBudgetCents) && ownerBudgetCents > 0 && costPerContract <= ownerBudgetCents,
+      "The all-in premium plus fees must fit the budget the owner quoted in their instruction.");
+  }
   check("options_exercise", facts.exerciseRiskControlled, "Opening requires verified settlement with no stock delivery or exercise debit.");
   if (facts.xspCapacity !== undefined) {
     check("options_capacity", facts.xspCapacity, "Opening requires no existing option exposure or working orders, and no unreconciled prior XSP entry.");

@@ -140,6 +140,54 @@ describe("trader prompt sections", () => {
     assert.match(text, /wait for the owner's tap in the app/);
   });
 
+  it("mandate_is_one_goal_hierarchy_owner_first_then_money_with_conviction_mode", async () => {
+    const text = await fullPrompt();
+    assert.match(text, /One goal hierarchy, no second goal/);
+    assert.match(text, /owner's latest direct instruction is an order/);
+    assert.match(text, /make money: grow the account net of all costs faster than simply holding SPY/);
+    assert.match(text, /never outrank an owner instruction, never veto one/);
+    assert.match(text, /deploying it promptly is the trade/);
+    assert.match(text, /Conviction mode/);
+    assert.match(text, /wallstreetbets-native retail trader/);
+    assert.match(text, /on your own initiative/);
+    assert.match(text, /Verified breaking news or a catalyst/);
+    assert.match(text, /the gate still decides/);
+    assert.match(text, /journal, notes and reports stay plain/);
+    assert.match(text, /In conviction mode \(see Mandate\) chat may go blunt and punchy; the journal never does/);
+  });
+
+  it("owner_orders_persist_across_sessions_and_budget_orders_execute_under_the_ceiling", async () => {
+    const text = await fullPrompt();
+    assert.match(text, /stays pending across sessions until it fills/);
+    assert.match(text, /a market close defers it, it never expires it/);
+    assert.match(text, /Never write an owner order off in notes or chat as expired/);
+    assert.match(text, /Budget orders:/);
+    assert.match(text, /all-in ceiling/);
+    assert.match(text, /refusing every fit because you prefer a different plan is disobedience/);
+    assert.match(text, /before any discretionary trade or research/);
+    assert.match(text, /an owner instruction to deploy cash or buy a named thing overrides them/);
+  });
+
+  it("owner_directed_options_skip_the_discretionary_vetoes_and_spend_the_quoted_budget", async () => {
+    const text = await fullPrompt();
+    assert.match(text, /Owner-directed options are orders, not research/);
+    assert.match(text, /no catalyst or hedge-objective requirement/);
+    assert.match(text, /no break-even, theta or portfolio-sensitivity veto/);
+    assert.match(text, /quote the owner's amount-bearing message verbatim in ownerInstruction/);
+    assert.match(text, /waives the EV hurdle/);
+    assert.match(text, /closest-to-the-money contract whose premium plus fees fits the ceiling/);
+    assert.match(text, /never close it at the session end/);
+    assert.match(text, /For discretionary options, if no budget can be established/);
+  });
+
+  it("xsp_owner_directed_orders_wait_for_the_tap_and_quote_the_budget", async () => {
+    const sections = createTraderPromptExtension("xsp").sections ?? [];
+    const text = (await Promise.all(sections.map((section) => section.render({} as never, {} as never)))).join("\n");
+    assert.match(text, /An owner-directed XSP order \(ownerInstruction set\) always waits for the owner's tap, even in Auto/);
+    assert.match(text, /quote the owner's amount-bearing message verbatim so their stated amount governs the premium budget/);
+    assert.match(text, /Auto can send eligible discretionary XSP entries/);
+  });
+
   it("prompt_no_longer_tells_the_agent_to_default_to_cash", async () => {
     const text = await fullPrompt();
     assert.ok(!/Default to hold\./.test(text), "the old default-to-hold rule is gone");
