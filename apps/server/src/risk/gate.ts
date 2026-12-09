@@ -90,17 +90,33 @@ const OWNER_MESSAGE_WINDOW_MS = 14 * 86_400_000;
 const normalizeInstruction = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
 
 /**
- * The owner's stated all-in option premium budget, in cents, taken from the
- * first dollar amount in their own message ("$200 in options", "200 dollars").
+ * The owner's stated all-in option premium budget, in cents, taken from their
+ * own message ("$200 in options", "200 dollars"). When a message names several
+ * amounts ("do a $45 trade now, then $200 in options tomorrow"), the amount
+ * nearest an options keyword wins; with no keyword the first amount stands.
  * The gate derives it from the matched owner message, never from the model's
  * ticket. Undefined when the owner named no amount.
  */
 function ownerOptionBudgetCents(text: string): number | undefined {
-  const match = /\$\s*(\d[\d,]*(?:\.\d{1,2})?)/.exec(text) ?? /(\d[\d,]*(?:\.\d{1,2})?)\s*(?:dollars|usd)\b/i.exec(text);
-  if (match === null) return undefined;
-  const dollars = Number(match[1]!.replace(/,/g, ""));
-  if (!Number.isFinite(dollars) || dollars <= 0) return undefined;
-  return Math.round(dollars * 100);
+  const candidates: Array<{ start: number; end: number; cents: number }> = [];
+  for (const match of text.matchAll(/\$\s*(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s*(?:dollars|usd)\b/gi)) {
+    const dollars = Number((match[1] ?? match[2]!).replace(/,/g, ""));
+    if (!Number.isFinite(dollars) || dollars <= 0) continue;
+    candidates.push({ start: match.index, end: match.index + match[0].length, cents: Math.round(dollars * 100) });
+  }
+  if (candidates.length === 0) return undefined;
+  const keywords = [...text.matchAll(/\boptions?\b|\bputs?\b|\bcalls?\b|\bxsp\b/gi)]
+    .map((match) => ({ start: match.index, end: match.index + match[0].length }));
+  if (candidates.length === 1 || keywords.length === 0) return candidates[0]!.cents;
+  const distance = (a: { start: number; end: number }, b: { start: number; end: number }) =>
+    a.end <= b.start ? b.start - a.end : b.end <= a.start ? a.start - b.end : 0;
+  let best = candidates[0]!;
+  let bestDistance = Infinity;
+  for (const candidate of candidates) {
+    const nearest = Math.min(...keywords.map((keyword) => distance(candidate, keyword)));
+    if (nearest < bestDistance) { best = candidate; bestDistance = nearest; }
+  }
+  return best.cents;
 }
 
 const etTimeFormat = new Intl.DateTimeFormat("en-US", {
