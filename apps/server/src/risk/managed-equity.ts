@@ -154,7 +154,14 @@ export function createManagedEquity(deps: Deps) {
   function entryRisk(intent: OrderIntent, window: EquityExecutionWindow, facts: EquityExecutionFacts, inputs: EntryInputs, currentId?: string, ownerDirected = false): RiskVerdict {
     const now = clock.now(), settings = store.getSettings();
     if (!currentFacts(facts, window, now) || facts.quote.symbol !== intent.symbol) return refused("No fresh, same-phase execution book.", "quote_fresh");
-    if (!facts.workingEquityIds || facts.workingEquityIds.length !== 0 ||
+    // Broker working buys in other symbols (e.g. a Robinhood DRIP micro-buy)
+    // no longer block every entry: their cash is reserved below instead.
+    // Without commitment detail the strict blanket refusal stands.
+    const brokerBuys = facts.workingBuyCommitments;
+    const workingConflict = brokerBuys === undefined
+      ? !facts.workingEquityIds || facts.workingEquityIds.length !== 0
+      : brokerBuys.some((buy) => buy.symbol === intent.symbol);
+    if (workingConflict ||
         facts.snapshot.positions.some((p) => p.symbol === intent.symbol) ||
         store.ordersSince(0).some((o) => o.id !== currentId && o.intent.symbol === intent.symbol &&
           !o.intent.longOption && (o.status === "held" || WORKING.has(o.status))) ||
@@ -165,7 +172,8 @@ export function createManagedEquity(deps: Deps) {
     if (intent.invalidationPrice >= facts.quote.bid) return refused("The immutable protection trigger must start below the fresh bid.");
     if (facts.snapshot.settledCash === undefined || !Number.isFinite(facts.snapshot.settledCash)) return refused("Unleveraged settled cash could not be verified.", "cash");
     const open = commitments(currentId);
-    const cashCommitments = open.reduce((sum, o) => sum + o.quantity * o.limitPrice, 0);
+    const cashCommitments = open.reduce((sum, o) => sum + o.quantity * o.limitPrice, 0) +
+      (brokerBuys ?? []).reduce((sum, buy) => sum + buy.quantity * buy.price, 0);
     const account: AccountSnapshot = { ...facts.snapshot, buyingPower: Math.max(0, facts.snapshot.buyingPower - cashCommitments),
       settledCash: Math.max(0, facts.snapshot.settledCash - cashCommitments) };
     const recentOrders = store.ordersSince(sevenDaysAgo(now)).filter((o) => o.id !== currentId);
