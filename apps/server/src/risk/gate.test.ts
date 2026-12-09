@@ -1509,6 +1509,19 @@ describe("long options in the shared order gate", () => {
     assert.equal(order.verdict.checks.find((c) => c.rule === "options_entry_spread")?.ok, true);
     assert.equal(directed.broker.placeCalls, 0);
 
+    // Composite message: the options amount nearest the keyword wins, not the
+    // first dollar figure in the text (live Dec 9 failure: "$45 trade ... then
+    // $200 in options" was read as a $45 budget).
+    for (const [id, text, quote] of [
+      ["owner-opts-3", "do a $45 trade into an AI-adjacent stock now, then $200 in options tomorrow", "$200 in options"],
+      ["owner-opts-4", "options budget: 200 dollars; also $45 into a stock", "options budget: 200 dollars"],
+    ] as const) {
+      const composite = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id, at: NOW - 1000, text }] });
+      const compositeOrder = await composite.gate.submit({ ...xspIntent(), ownerInstruction: quote });
+      assert.equal(compositeOrder.status, "pending_approval", JSON.stringify(compositeOrder.verdict));
+      assert.equal(composite.broker.placeCalls, 0);
+    }
+
     const noAmount = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id: "owner-opts-2", at: NOW - 1000, text: "get options now today please" }] });
     noAmount.store.settings.risk.maxSpreadBps = 100;
     const refused = await noAmount.gate.submit({ ...xspIntent(), ownerInstruction: "get options now today please" });
