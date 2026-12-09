@@ -89,6 +89,20 @@ const DUPLICATE_RETRY_WINDOW_MS = 30 * 60_000;
 const OWNER_MESSAGE_WINDOW_MS = 14 * 86_400_000;
 const normalizeInstruction = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
 
+/**
+ * The owner's stated all-in option premium budget, in cents, taken from the
+ * first dollar amount in their own message ("$200 in options", "200 dollars").
+ * The gate derives it from the matched owner message, never from the model's
+ * ticket. Undefined when the owner named no amount.
+ */
+function ownerOptionBudgetCents(text: string): number | undefined {
+  const match = /\$\s*(\d[\d,]*(?:\.\d{1,2})?)/.exec(text) ?? /(\d[\d,]*(?:\.\d{1,2})?)\s*(?:dollars|usd)\b/i.exec(text);
+  if (match === null) return undefined;
+  const dollars = Number(match[1]!.replace(/,/g, ""));
+  if (!Number.isFinite(dollars) || dollars <= 0) return undefined;
+  return Math.round(dollars * 100);
+}
+
 const etTimeFormat = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
   hour: "2-digit",
@@ -259,13 +273,17 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<
     if (adapter.xspOpenOnly && !isExit && (ticket.symbol !== "XSP" || ticket.contracts !== 1)) {
       return refused("options_xsp_only", "Opening is limited to one verified cash-settled XSP contract.");
     }
+    let ownerPremiumBudgetCents: number | undefined;
     if (adapter.closeOnly || (adapter.xspOpenOnly && ticket.symbol !== "XSP") || intent.ownerInstruction !== undefined) {
       const now = clock.now();
       const words = intent.ownerInstruction === undefined ? "" : normalizeInstruction(intent.ownerInstruction);
-      const ownerRequest = words.length >= 12 && deps.ownerMessagesSince?.(now - OWNER_MESSAGE_WINDOW_MS)
-        .some((message) => message.at >= now - OWNER_MESSAGE_WINDOW_MS && message.at <= now &&
-          normalizeInstruction(message.text).includes(words));
-      if (!ownerRequest) return refused("options_owner_request", "An options order requires a recent, quoted owner request.");
+      const matched = words.length >= 12 ? deps.ownerMessagesSince?.(now - OWNER_MESSAGE_WINDOW_MS)
+        .find((message) => message.at >= now - OWNER_MESSAGE_WINDOW_MS && message.at <= now &&
+          normalizeInstruction(message.text).includes(words)) : undefined;
+      if (matched === undefined) return refused("options_owner_request", "An options order requires a recent, quoted owner request.");
+      if (!isExit && intent.ownerInstruction !== undefined) {
+        ownerPremiumBudgetCents = ownerOptionBudgetCents(matched.text);
+      }
     }
     if (adapter.xspOpenOnly && !isExit) {
       const reviewDate = intent.timeStopDate;
@@ -294,8 +312,17 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<
       }
       remember?.(facts.accountPin);
       const settings = store.getSettings();
-      const verdict = evaluateLongOption(ticket, { ...facts, settings, market: calendar.clock(clock.now()) });
+      const verdict = evaluateLongOption(ticket, {
+        ...facts,
+        settings,
+        market: calendar.clock(clock.now()),
+        ...(ownerPremiumBudgetCents === undefined ? {} : { ownerPremiumBudgetCents }),
+      });
       if (!adapter.xspOpenOnly || isExit || !verdict.approved) return verdict;
+      if (intent.ownerInstruction !== undefined) {
+        return { ...verdict, checks: [...verdict.checks, { rule: "options_ev_after_costs", ok: true,
+          detail: "owner order: waived; the owner's quoted premium budget governs." }] };
+      }
       const { bidCents, askCents } = facts.quote;
       const mid = (bidCents + askCents) / 2;
       const costFloor = ((askCents - bidCents) * 100 + 2 * facts.feeReservePerContractCents) / mid;

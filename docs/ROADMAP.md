@@ -1,5 +1,13 @@
 # Roadmap
 
+## Owner-first execution, owner-directed XSP budget, conviction mode — December 8, 2026
+
+- Chat evidence Dec 6–8: six owner directives to put $200 (later $150) into options produced zero tickets. The trader vetoed on its own hedge strike/break-even/theta analysis, treated the amount as a target price for one invented contract, and recorded the instruction as expired at each close. The gate also capped any premium at the 3% per-trade risk allowance (~$42), below every XSP contract the owner asked for.
+- Mandate rewritten as one hierarchy: owner instruction first as an order, money-making second; playbooks and regime bands govern discretion only. Pending owner orders persist across sessions until filled, cancelled by the owner, or hard-blocked. Named amounts are all-in ceilings to deploy under.
+- Gate: for an owner-directed buy-to-open with a verbatim-quoted owner message, the premium budget is derived server-side from the amount in that message and replaces the per-trade risk allowance (cash and $500 notional still bind); the EV hurdle is waived as with owner share orders. Ticket still waits for the owner's tap. Discretionary options unchanged.
+- Conviction mode: verified news/catalysts, asymmetric clearing setups, momentum, or owner push can trigger immediate full-size action and blunt WSB-native chat voice; execution discipline and plain journal/reports unchanged.
+- Verification: prompt and gate regressions added; no client/wire change. Deployment pending merge; after go-live the owner-directed options instruction is re-sent through owner chat and the resulting approval ticket verified.
+
 ## Extended equity sessions — December 6, 2026
 
 - Triggered managed-buy remainder follow-up: after per-order owner confirmation,

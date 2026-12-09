@@ -1,5 +1,18 @@
 # Robinhood Harness: spec
 
+## Owner-first execution and conviction mode — December 8, 2026
+
+Goal: one hierarchy only. (1) The owner's latest direct instruction is an order, executed at the first eligible moment. (2) Within everything the owner has not decided, maximize net account growth versus SPY. Chat review Dec 6–8: the owner directed $200 into options six times; the trader never submitted a ticket, vetoing on an invented hedge strike, break-even distance and theta, and wrote the instruction off as expired at each close.
+
+Checks:
+1. Pending owner orders persist across sessions until filled, cancelled in the owner's own words, or blocked by a hard engine/broker/session limit. A market close defers; it never expires an instruction.
+2. A named dollar amount is an all-in ceiling to spend under, not a suggestion to judge. For owner-directed XSP options the gate derives the premium budget from the amount in the matched owner message (quoted verbatim in ownerInstruction), replacing the per-trade risk allowance for that ticket; settled cash, the $500 notional cap, spread/session/halt/entry checks, one-contract and exit-review rules still bind, and the EV hurdle is waived exactly as strategy checks are waived for owner share orders. The ticket still waits for the owner's approval tap.
+3. Discretionary options keep the full rubric (comparison, catalyst/hedge objective, break-even, theta scenarios). Owner-directed options skip its vetoes; the trader picks the fitting contract closest to the money and reports risks in one line.
+4. Conviction mode: on verified breaking news/catalysts, asymmetric setups that clear their checks, momentum, or the owner's push, the trader may act immediately at full allowed size and speak bluntly like a WSB-native retail trader in chat. Tool numbers, gate decisions, stops, journal and reports are unchanged; journal/notes/reports stay plain.
+5. Prompt and gate regressions cover the hierarchy, persistence, budget ceiling, EV waiver, tap requirement and discretionary path; root typecheck and server tests pass.
+
+Not doing: no gate bypass, no raised engine limits for discretionary trades, no auto-placement of owner orders without the owner's tap, no new client/wire surface (both clients therefore unchanged), no test order placed by engineering.
+
 ## Extended equity sessions — December 6, 2026
 
 Goal: support the actual Robinhood equity sessions around Nasdaq's 23/5 launch,
