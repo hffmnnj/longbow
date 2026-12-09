@@ -267,9 +267,11 @@ export function createAfterHoursEquityAdapter(connect: () => Connection, clock: 
         throw new BrokerMappingError("Discovered review and placement schemas do not preserve the same ticket.");
       }
       const response = await connection.read(review.tool.name, review.args);
-      if (response.customer_approval_required !== false || !Array.isArray(response.order_checks)) {
-        throw new BrokerMappingError("Robinhood did not explicitly confirm a clean, approval-free review.");
-      }
+      // Match the regular placement path's review semantics: live review
+      // responses may omit customer_approval_required/order_checks or return
+      // checks as an object. validateReview still refuses approval-required
+      // and non-empty checks; ticket integrity comes from the refId payload
+      // binding above plus the dispatch rechecks, not field presence.
       validateReview(response);
       let attempted = false;
       return {
