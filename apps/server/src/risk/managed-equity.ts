@@ -151,7 +151,7 @@ export function createManagedEquity(deps: Deps) {
     facts.quote.at >= Math.max(window.openedAt, now - AFTER_HOURS_FRESH_MS) && facts.quote.at <= now &&
     Number.isFinite(facts.quote.bid) && Number.isFinite(facts.quote.ask) && facts.quote.bid > 0 && facts.quote.ask >= facts.quote.bid;
 
-  function entryRisk(intent: OrderIntent, window: EquityExecutionWindow, facts: EquityExecutionFacts, inputs: EntryInputs, currentId?: string): RiskVerdict {
+  function entryRisk(intent: OrderIntent, window: EquityExecutionWindow, facts: EquityExecutionFacts, inputs: EntryInputs, currentId?: string, ownerDirected = false): RiskVerdict {
     const now = clock.now(), settings = store.getSettings();
     if (!currentFacts(facts, window, now) || facts.quote.symbol !== intent.symbol) return refused("No fresh, same-phase execution book.", "quote_fresh");
     if (!facts.workingEquityIds || facts.workingEquityIds.length !== 0 ||
@@ -179,7 +179,7 @@ export function createManagedEquity(deps: Deps) {
     const possibleDayTrades = countDayTrades(recentOrders, window.tradingDay, calendar.tradingDaysBetween, possibleDays);
     if (possibleDayTrades >= settings.risk.maxDayTrades5d) return refused("Day-trade capacity cannot arm a same-day protective sale.", "day_trades");
     const verdict = evaluate({
-      ...inputs, intent, settings, account, quote: facts.quote, market: calendar.clock(now),
+      ...inputs, intent, settings, account, quote: facts.quote, market: calendar.clock(now), ownerDirected,
       ...(window.kind === "regular" ? {} : { afterHoursEquity: { session: window, freshTrade: false, guardedEntry: true } }),
       equityMarks, equityOrderDays: possibleDays,
       recentOrders, openBuyCommitments: open,
@@ -266,23 +266,25 @@ export function createManagedEquity(deps: Deps) {
       return patchOrder(order, { status: "expired", error: "The original protection or order terms changed; submit for a new approval." });
     }
     const { window, pin } = binding;
+    const ownerDirected = order.ownerMessageId !== undefined;
     try {
       const first = await adapter.facts(order.intent.symbol, window, pin, "entry");
       const inputs = await inputsFor(order.intent, first);
-      const initial = entryRisk(order.intent, window, first, inputs);
+      const initial = entryRisk(order.intent, window, first, inputs, undefined, ownerDirected);
       if (!initial.approved || first.accountPin !== pin) return patchOrder(order, { status: "rejected_risk", verdict: initial });
       const settings = store.getSettings();
       if (source === "auto" && settings.mode === "approve") return patchOrder(order, { verdict: initial });
       const systemOne = JSON.stringify(settings.systemOne);
-      const advisory = settings.systemOne.enabled && settings.systemOne.gate !== "off"
+      const rawAdvisory = settings.systemOne.enabled && settings.systemOne.gate !== "off"
         ? await deps.entryReview?.(order.intent, settings.systemOne.gate).catch(() => undefined) : undefined;
+      const advisory = rawAdvisory === undefined || !ownerDirected ? rawAdvisory : { ...rawAdvisory, ok: true };
       if (advisory && !advisory.ok) return patchOrder(order, { status: "rejected_risk",
         verdict: { ...initial, approved: false, checks: [...initial.checks, advisory] } });
       const began = clock.now();
       const reviewed = await adapter.review(order, pin, route(window));
       const facts = await adapter.facts(order.intent.symbol, window, pin, "entry");
       const finalInputs = await inputsFor(order.intent, facts);
-      const final = entryRisk(order.intent, window, facts, finalInputs);
+      const final = entryRisk(order.intent, window, facts, finalInputs, undefined, ownerDirected);
       const current = store.getSettings();
       if (!sameWindow(window, clock.now())) return patchOrder(order, { status: "expired" });
       if (!final.approved || facts.accountPin !== pin || systemOne !== JSON.stringify(current.systemOne) ||
@@ -293,7 +295,7 @@ export function createManagedEquity(deps: Deps) {
       // before the first possible HTTP attempt.
       const ready = store.updateOrder(order.id, { verdict: advisory ? { ...final, checks: [...final.checks, advisory] } : final, updatedAt: clock.now() });
       const placement = await dispatch({ order: ready, pin, window, facts, reviewed, reviewBegan: began,
-        recheck: () => entryRisk(order.intent, window, facts, finalInputs, order.id).approved });
+        recheck: () => entryRisk(order.intent, window, facts, finalInputs, order.id, ownerDirected).approved });
       return placement;
     } catch {
       const current = store.getOrder(order.id);
@@ -311,14 +313,17 @@ export function createManagedEquity(deps: Deps) {
     const window = initialWindow(createdAt);
     let verdict: RiskVerdict;
     let facts: EquityExecutionFacts | undefined;
-    if (ownerMessageId !== undefined) verdict = refused("An owner-directed buy needs separate explicit authorization for protection; no stop was attached.");
-    else if (!window || !adapter || !ledger || !isWholeDayLimit(intent) || !exactPrice(intent.invalidationPrice) ||
+    if (!window || !adapter || !ledger || !isWholeDayLimit(intent) || !exactPrice(intent.invalidationPrice) ||
         !exactPrice(intent.limitPrice) || intent.invalidationPrice >= intent.limitPrice) {
       verdict = refused("Eligible buys require a whole-share day limit and an exact, lower immutable protection floor.");
     } else {
       try {
         facts = await adapter.facts(intent.symbol, window, undefined, "entry");
-        verdict = entryRisk(intent, window, facts, await inputsFor(intent, facts));
+        verdict = entryRisk(intent, window, facts, await inputsFor(intent, facts), undefined, ownerMessageId !== undefined);
+        if (ownerMessageId !== undefined && verdict.approved) {
+          verdict = { ...verdict, checks: [...verdict.checks, { rule: "market_hours_24h_owner", ok: true,
+            detail: "owner order: protection trigger and floor at the invalidation price are bound to this ticket; placement waits for the owner's tap." }] };
+        }
       } catch { verdict = refused("Fresh broker account, eligibility, settled cash or overlapping order facts unavailable."); }
     }
     const order = store.addOrder({ createdAt, updatedAt: clock.now(),
@@ -330,7 +335,7 @@ export function createManagedEquity(deps: Deps) {
     if (window && facts && order.extendedProtection) {
       pending.set(order.id, { pin: facts.accountPin, window, intent: JSON.stringify(order.intent),
         protection: JSON.stringify(order.extendedProtection) });
-      if (store.getSettings().mode === "auto") return placeParent(order, "auto");
+      if (ownerMessageId === undefined && store.getSettings().mode === "auto") return placeParent(order, "auto");
     }
     publish(order);
     return order;

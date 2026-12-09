@@ -859,14 +859,20 @@ describe("24 Hour Market reducing-sale gate", () => {
     assert.equal(f.calls.placement, 1);
   });
 
-  it("refuses an explicit owner buy without separate stop authorization and fails closed on settled cash", async () => {
+  it("binds protection terms to an explicit owner overnight buy, waits for the tap, and fails closed on settled cash", async () => {
     const ownerInstruction = "Buy two AAPL shares at $150.";
     const owner = fixture(night, "auto", [{ id: "owner-buy", at: night - 1000, text: ownerInstruction }]);
     owner.setPosition(0);
-    const denied = await owner.gate.submit({ ...purchase(), ownerInstruction });
-    assert.equal(denied.status, "rejected_risk");
-    assert.match(denied.verdict.checks[0]?.detail ?? "", /separate explicit authorization/);
+    const pending = await owner.gate.submit({ ...purchase(), ownerInstruction });
+    assert.equal(pending.status, "pending_approval", JSON.stringify(pending.verdict.checks.filter((c) => !c.ok)));
+    assert.equal(pending.ownerMessageId, "owner-buy");
+    assert.deepEqual(pending.extendedProtection, { state: "awaiting_fill", triggerPrice: 140, limitFloor: 140, remainingShares: 0 });
+    assert.match(pending.verdict.checks.find((c) => c.rule === "market_hours_24h_owner")?.detail ?? "", /waits for the owner's tap/);
     assert.equal(owner.calls.review, 0);
+    assert.equal(owner.calls.placement, 0);
+    const submitted = await owner.gate.approve(pending.id);
+    assert.equal(submitted.status, "submitted", submitted.error ?? JSON.stringify(submitted.verdict.checks.filter((c) => !c.ok)));
+    assert.equal(owner.calls.placement, 1);
     const cash = fixture();
     cash.setPosition(0);
     cash.setSettledCash(299);
