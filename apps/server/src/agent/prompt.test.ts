@@ -169,6 +169,17 @@ describe("trader prompt sections", () => {
     assert.match(text, /an owner instruction to deploy cash or buy a named thing overrides them/);
   });
 
+  it("owner_orders_execute_after_hours_in_any_verified_permitted_window", async () => {
+    const text = await fullPrompt();
+    assert.match(text, /After-hours execution: regular hours are not the only window/);
+    assert.match(text, /check the current window in the same turn/);
+    assert.match(text, /rh_overnight_equities in the 20:00-04:00 window/);
+    assert.match(text, /pre\/post extended session, or overnight/);
+    assert.match(text, /whole-share limits only outside regular hours/);
+    assert.match(text, /never by itself a reason to defer an owner order/);
+    assert.match(text, /say that exact blocker in one line and keep the order pending/);
+  });
+
   it("owner_directed_options_skip_the_discretionary_vetoes_and_spend_the_quoted_budget", async () => {
     const text = await fullPrompt();
     assert.match(text, /Owner-directed options are orders, not research/);
