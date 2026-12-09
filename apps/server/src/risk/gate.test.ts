@@ -1459,13 +1459,15 @@ describe("long options in the shared order gate", () => {
       reconcile: async () => undefined, cancel: async () => {},
     };
     const directed = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id: "owner-opts", at: NOW - 1000, text: "$200 in options" }] });
-    directed.store.settings.risk.maxSpreadBps = 100;
+    // No spread patch: the fixture spread (~57 bps) exceeds the default 20 bps cap, as real XSP quotes do.
     const order = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
     assert.equal(order.status, "pending_approval", JSON.stringify(order.verdict));
     assert.equal(order.verdict.checks.find((c) => c.rule === "options_premium_at_risk")?.ok, true);
     assert.deepEqual(order.verdict.checks.find((c) => c.rule === "options_owner_budget"),
       { rule: "options_owner_budget", ok: true, detail: "The all-in premium plus fees must fit the budget the owner quoted in their instruction." });
     assert.match(order.verdict.checks.find((c) => c.rule === "options_ev_after_costs")?.detail ?? "", /owner order: waived/);
+    assert.match(order.verdict.checks.find((c) => c.rule === "options_entry_spread")?.detail ?? "", /owner order: waived/);
+    assert.equal(order.verdict.checks.find((c) => c.rule === "options_entry_spread")?.ok, true);
     assert.equal(directed.broker.placeCalls, 0);
 
     const noAmount = setup({ mode: "auto", optionBroker: broker, ownerMessages: [{ id: "owner-opts-2", at: NOW - 1000, text: "get options now today please" }] });
