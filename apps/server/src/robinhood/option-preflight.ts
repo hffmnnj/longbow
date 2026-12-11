@@ -96,23 +96,40 @@ export async function reviewLongOption(input: LongOptionTicket, call: PreviewCal
   const request = optionOrderRequest(parsed.data, accountId);
   signal?.throwIfAborted();
   const result = await call("review_option_order", request.review, signal);
-  if (!Array.isArray(result.order_checks) || typeof result.customer_approval_required !== "boolean") {
-    // Report only the response *shape* (key names and value kinds, never
-    // values): the live preview reply did not match the documented fields,
-    // and this is the only evidence channel that reaches the operator.
+  // Live preview replies confirm customer_approval_required as a boolean but
+  // do not always carry alerts under order_checks (the equity review path
+  // learned the same: fields may be omitted or returned as an object; see
+  // validateReview). Require the explicit approval boolean, count alerts
+  // from any recognized alerts field, and fail closed on anything else.
+  const responseShape = (): string => {
     const describe = (value: unknown): string => Array.isArray(value) ? `array(${value.length})` :
-      value !== null && typeof value === "object" ? `keys(${Object.keys(value).sort().join(",")})` : typeof value;
-    const shape = Object.keys(result).sort().map((key) => `${key}:${describe(result[key])}`).join(", ").slice(0, 240);
+      value !== null && typeof value === "object" ? "object" : typeof value;
+    return Object.keys(result).sort().map((key) => `${key}:${describe(result[key])}`).join(", ").slice(0, 800) || "(none)";
+  };
+  const failClosed = (): never => {
     throw new BrokerMappingError(
-      `Broker preview did not confirm approval and alert status; nothing was submitted. Response shape: ${shape || "(none)"}`);
+      `Broker preview did not confirm approval and alert status; nothing was submitted. Response shape: ${responseShape()}`);
+  };
+  const approvalRequired = result.customer_approval_required;
+  if (typeof approvalRequired !== "boolean") {
+    throw new BrokerMappingError(
+      `Broker preview did not confirm approval and alert status; nothing was submitted. Response shape: ${responseShape()}`);
+  }
+  let preTradeAlertCount = 0;
+  for (const field of ["order_checks", "checks", "alerts", "pre_trade_alerts", "warnings"] as const) {
+    const value = result[field];
+    if (value === undefined) continue;
+    if (Array.isArray(value)) preTradeAlertCount += value.length;
+    else if (value !== null && typeof value === "object") preTradeAlertCount += Object.keys(value).length;
+    else failClosed();
   }
   const preview = {
     ...parsed.data,
     kind: "preview-only", maxPremiumOrLimitProceedsCents: request.limitNotionalCents,
-    premiumExcludesFees: true, robinhoodApprovalRequired: result.customer_approval_required,
-    preTradeAlertCount: result.order_checks.length,
+    premiumExcludesFees: true, robinhoodApprovalRequired: approvalRequired,
+    preTradeAlertCount,
     // Remote messages can contain sensitive details or text that looks like instructions.
-    nextStep: result.order_checks.length === 0 ? "This was a broker preview only; no order was submitted." :
+    nextStep: preTradeAlertCount === 0 ? "This was a broker preview only; no order was submitted." :
       "Robinhood reported pre-trade alerts. Review them in the Robinhood app; nothing was submitted.",
   } as const;
   return { request, preview };

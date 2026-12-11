@@ -124,6 +124,29 @@ test("a sell-to-close preview maps close legs and surfaces pre-trade alerts with
     "Robinhood reported pre-trade alerts. Review them in the Robinhood app; nothing was submitted.");
 });
 
+test("live preview shapes without order_checks still confirm approval and alert status", async () => {
+  // Observed live Dec 11: the reply carries customer_approval_required as a
+  // boolean plus fee/collateral detail, with no order_checks array.
+  const bare = broker({ review_option_order: () => ({ customer_approval_required: false, fees: { total: "0" } }) });
+  const barePreview = await previewLongOption(valid, bare.call, session);
+  assert.equal(barePreview.robinhoodApprovalRequired, false);
+  assert.equal(barePreview.preTradeAlertCount, 0);
+
+  const aliased = broker({
+    review_option_order: () => ({ customer_approval_required: true, checks: [{ message: "alert" }] }),
+  });
+  const aliasedPreview = await previewLongOption(valid, aliased.call, session);
+  assert.equal(aliasedPreview.robinhoodApprovalRequired, true);
+  assert.equal(aliasedPreview.preTradeAlertCount, 1);
+
+  const objectAlerts = broker({
+    review_option_order: () => ({ customer_approval_required: false, pre_trade_alerts: { margin: "warn" } }),
+  });
+  const objectPreview = await previewLongOption(valid, objectAlerts.call, session);
+  assert.equal(objectPreview.preTradeAlertCount, 1);
+  assert.match(objectPreview.nextStep, /pre-trade alerts/);
+});
+
 test("missing or unrecognized options approval stops before any contract lookup or review", async () => {
   for (const level of ["option_level_0", "option_level_1", "", null, "option_level_9"]) {
     const { call, calls } = broker({ get_accounts: () => ({ accounts: [account({ option_level: level })] }) });
@@ -157,10 +180,9 @@ test("a mismatched or ambiguous contract stops before the broker review", async 
 test("an unrecognized or ambiguous broker preview reply fails closed", async () => {
   for (const reply of [
     {},
-    { customer_approval_required: false },
     { order_checks: [] },
     { order_checks: "none", customer_approval_required: false },
-    { order_checks: {}, customer_approval_required: false },
+    { checks: "none", customer_approval_required: false },
     { order_checks: [], customer_approval_required: "no" },
   ]) {
     const { call, calls } = broker({ review_option_order: () => reply });
@@ -177,7 +199,7 @@ test("an unrecognized preview reply reports its response shape without values", 
   });
   await assert.rejects(previewLongOption(valid, call, session), (error: unknown) => {
     assert.ok(error instanceof BrokerMappingError, `expected BrokerMappingError, got ${String(error)}`);
-    assert.match(error.message, /Response shape: approval:keys\(required\), checks:array\(0\), note:string/);
+    assert.match(error.message, /Response shape: approval:object, checks:array\(0\), note:string/);
     assert.doesNotMatch(error.message, /secret-value/);
     return true;
   });
