@@ -20,27 +20,42 @@ export function optionOrderRows(data: Record<string, unknown>): Record<string, u
  * The client's submitted idempotency key is not returned on the placed order.
  * Matching price/time/contract isn't proof of ownership. No match, including
  * a complete empty list, is not proof that an uncertain send was rejected.
+ *
+ * One scoped exception: an uncertain send whose acknowledgment carried no
+ * identity at all (no broker order ID, no approval receipt) can only be
+ * adopted from the adapter's agent-initiated, creation-window query. There,
+ * a sole row matching the approved contract and terms exactly - carrying no
+ * ref_id, so no other order's reference - is adopted; zero or several
+ * candidates never prove anything.
  */
 export function reconcileOptionOrder(order: OrderRecord, accountId: string, rows: Record<string, unknown>[], approvalId?: string): State | undefined {
   const t = order.intent.longOption;
   if (!t) throw new BrokerMappingError("Options reconciliation requires a contract ticket");
-  const found = rows.filter((row) => order.brokerOrderId !== undefined
-    ? (row.id ?? row.order_id) === order.brokerOrderId
-    : approvalId !== undefined && row.ref_id === approvalId);
+  const buy = t.side === "buy-to-open";
+  const termsMismatch = (row: Record<string, unknown>): boolean => {
+    const id = row.id ?? row.order_id;
+    if (typeof id !== "string" || !optionBrokerId.test(id) ||
+        row.id !== undefined && row.order_id !== undefined && row.id !== row.order_id ||
+        row.account_number !== undefined && row.account_number !== accountId ||
+        !Array.isArray(row.legs) || row.legs.length !== 1 ||
+        positiveNumber(row.quantity) !== t.contracts || positiveNumber(row.price) !== t.limitCents / 100) return true;
+    const leg = record(row.legs[0]);
+    return leg.option_id !== t.instrumentId || leg.side !== (buy ? "buy" : "sell") ||
+      leg.position_effect !== (buy ? "open" : "close") || positiveNumber(leg.ratio_quantity) !== 1;
+  };
+  const mismatch = () => new BrokerMappingError("Robinhood options order did not match the approved contract and terms");
+  const identified = order.brokerOrderId !== undefined || approvalId !== undefined;
+  const found = identified
+    ? rows.filter((row) => order.brokerOrderId !== undefined
+      ? (row.id ?? row.order_id) === order.brokerOrderId
+      : row.ref_id === approvalId)
+    : rows.filter((row) => row.ref_id === undefined && !termsMismatch(row));
   if (found.length === 0) return undefined;
   if (found.length !== 1) throw new BrokerMappingError("Robinhood options order identity was ambiguous");
   const row = found[0]!;
+  if (termsMismatch(row)) throw mismatch();
   const id = row.id ?? row.order_id;
-  const mismatch = () => new BrokerMappingError("Robinhood options order did not match the approved contract and terms");
-  if (typeof id !== "string" || !optionBrokerId.test(id) ||
-      row.id !== undefined && row.order_id !== undefined && row.id !== row.order_id ||
-      row.account_number !== undefined && row.account_number !== accountId ||
-      !Array.isArray(row.legs) || row.legs.length !== 1 ||
-      positiveNumber(row.quantity) !== t.contracts || positiveNumber(row.price) !== t.limitCents / 100) throw mismatch();
-  const leg = record(row.legs[0]);
-  const buy = t.side === "buy-to-open";
-  if (leg.option_id !== t.instrumentId || leg.side !== (buy ? "buy" : "sell") ||
-      leg.position_effect !== (buy ? "open" : "close") || positiveNumber(leg.ratio_quantity) !== 1) throw mismatch();
+  if (typeof id !== "string") throw mismatch();
 
   const filled = positiveNumber(row.processed_quantity ?? row.cumulative_quantity);
   if (filled === undefined || !Number.isInteger(filled) || filled > t.contracts) throw mismatch();

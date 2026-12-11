@@ -460,6 +460,36 @@ test("the client idempotency key is not proof of an options order's identity", a
   assert.equal(await makeAdapter(fake.call).reconcile(attempt), undefined);
 });
 
+test("an uncertain send adopts the sole exact-terms row when the ack carried no identity", async () => {
+  const order = optionOrder({ status: "triggering" });
+  const fake = fakeBroker({
+    get_accounts: { accounts: [account()] },
+    get_option_orders: (args) => {
+      assert.deepEqual(args, {
+        account_number: DEDICATED,
+        agent_initiated: true,
+        created_at_gte: new Date(order.createdAt - 60_000).toISOString(),
+      });
+      return { orders: [
+        orderRow({ id: OTHER_BROKER_ORDER, ref_id: undefined, price: "9.99" }),
+        orderRow({ ref_id: undefined, state: "filled", processed_quantity: "2" }),
+      ] };
+    },
+  });
+  assert.deepEqual(await makeAdapter(fake.call).reconcile(order), {
+    brokerOrderId: BROKER_ORDER, status: "filled", filledQuantity: 2, averageFillPrice: 1.65,
+  });
+
+  const ambiguous = fakeBroker({
+    get_accounts: { accounts: [account()] },
+    get_option_orders: { orders: [
+      orderRow({ ref_id: undefined }),
+      orderRow({ id: OTHER_BROKER_ORDER, ref_id: undefined }),
+    ] },
+  });
+  await expectMappingError(makeAdapter(ambiguous.call).reconcile(order), /identity was ambiguous/);
+});
+
 test("cancel acts only after the exact existing order reconciles", async () => {
   const order = optionOrder({ brokerOrderId: BROKER_ORDER });
   const cancelled: Record<string, unknown>[] = [];
