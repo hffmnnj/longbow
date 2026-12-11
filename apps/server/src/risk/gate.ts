@@ -367,7 +367,11 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<
     let reviewed: Awaited<ReturnType<NonNullable<OrderGateDeps["options"]>["review"]>>;
     try {
       reviewed = await deps.options.review(ticket, accountPin);
-    } catch {
+    } catch (error) {
+      log.warn("options broker review failed", {
+        orderId: existing.id,
+        error: error instanceof Error ? error.message : "unknown",
+      });
       return update({ verdict, status: "failed", error: "Broker options review failed; no placement attempted." });
     }
     const finalVerdict = await checkOption(existing.intent, existing.id);

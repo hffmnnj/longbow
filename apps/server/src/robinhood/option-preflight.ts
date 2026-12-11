@@ -97,7 +97,14 @@ export async function reviewLongOption(input: LongOptionTicket, call: PreviewCal
   signal?.throwIfAborted();
   const result = await call("review_option_order", request.review, signal);
   if (!Array.isArray(result.order_checks) || typeof result.customer_approval_required !== "boolean") {
-    throw new BrokerMappingError("Broker preview did not confirm approval and alert status; nothing was submitted.");
+    // Report only the response *shape* (key names and value kinds, never
+    // values): the live preview reply did not match the documented fields,
+    // and this is the only evidence channel that reaches the operator.
+    const describe = (value: unknown): string => Array.isArray(value) ? `array(${value.length})` :
+      value !== null && typeof value === "object" ? `keys(${Object.keys(value).sort().join(",")})` : typeof value;
+    const shape = Object.keys(result).sort().map((key) => `${key}:${describe(result[key])}`).join(", ").slice(0, 240);
+    throw new BrokerMappingError(
+      `Broker preview did not confirm approval and alert status; nothing was submitted. Response shape: ${shape || "(none)"}`);
   }
   const preview = {
     ...parsed.data,

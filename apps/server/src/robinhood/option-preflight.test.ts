@@ -171,6 +171,18 @@ test("an unrecognized or ambiguous broker preview reply fails closed", async () 
   }
 });
 
+test("an unrecognized preview reply reports its response shape without values", async () => {
+  const { call } = broker({
+    review_option_order: () => ({ checks: [], approval: { required: false }, note: "secret-value" }),
+  });
+  await assert.rejects(previewLongOption(valid, call, session), (error: unknown) => {
+    assert.ok(error instanceof BrokerMappingError, `expected BrokerMappingError, got ${String(error)}`);
+    assert.match(error.message, /Response shape: approval:keys\(required\), checks:array\(0\), note:string/);
+    assert.doesNotMatch(error.message, /secret-value/);
+    return true;
+  });
+});
+
 test("preview refuses adjusted, mismatched, or close-only chains before broker review", async () => {
   for (const candidate of [
     chain({ cash_component: "5.00" }),
