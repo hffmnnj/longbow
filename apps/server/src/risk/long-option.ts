@@ -100,7 +100,21 @@ export function evaluateLongOption(ticket: LongOptionTicket, facts: LongOptionRi
     ownerBudgetCents !== undefined
       ? "owner order: waived; the owner's quoted premium budget and limit price govern execution cost."
       : "The quoted option spread must fit the existing configured risk limit.");
-  check("options_entry_limit", quoteOk && ticket.limitCents <= quote.askCents && ticket.contracts <= quote.askSize,
-    "An opening limit must not exceed the verified ask; displayed ask size must cover this count.");
+  // A marketable owner ticket is submitted at the ask, so any approval-latency
+  // downtick in the ask would reject it at recheck (three live XSP tickets died
+  // exactly this way on Dec 11). For owner-budget tickets the quoted budget and
+  // the limit itself still cap the all-in premium, and a limit order fills at
+  // or below the limit, so allow up to 20 cents of ask drift; the displayed
+  // ask must still cover the count and the premium must still fit the budget.
+  const OWNER_ENTRY_LIMIT_DRIFT_CENTS = 20;
+  const ownerBudgetGoverns = ownerBudgetCents !== undefined && whole(ownerBudgetCents) && ownerBudgetCents > 0 &&
+    costPerContract <= ownerBudgetCents;
+  const entryLimitOk = quoteOk && whole(ticket.limitCents) && ticket.contracts <= quote.askSize &&
+    (ticket.limitCents <= quote.askCents ||
+      (ownerBudgetGoverns && ticket.limitCents - quote.askCents <= OWNER_ENTRY_LIMIT_DRIFT_CENTS));
+  check("options_entry_limit", entryLimitOk,
+    ownerBudgetGoverns
+      ? "Owner order: the limit may exceed the verified ask by up to 20 cents of drift since submission while the all-in premium fits the owner's quoted budget; displayed ask size must cover this count."
+      : "An opening limit must not exceed the verified ask; displayed ask size must cover this count.");
   return { isExit, approved: checks.every((c) => c.ok), checks, maxQuantity };
 }
