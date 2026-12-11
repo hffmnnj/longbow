@@ -1692,6 +1692,33 @@ describe("long options in the shared order gate", () => {
     assert.equal(final.filledQuantity, 1);
     assert.equal(f.broker.placeCalls, 0);
   });
+
+  it("reconciliation never binds a broker order already bound to another local order", async () => {
+    const f = setup({ mode: "auto", optionBroker: {
+      facts: optionFacts,
+      review: async () => assert.fail("no placement in this test"),
+      reconcile: async (o) => o.id === bound.id
+        ? undefined
+        : { brokerOrderId: "broker-bound-1", status: "filled", filledQuantity: 1, averageFillPrice: 1.75 },
+      cancel: async () => {},
+    } });
+    const bound = f.store.addOrder({
+      createdAt: NOW, updatedAt: NOW, intent: optionIntent(),
+      verdict: { approved: true, isExit: false, checks: [] },
+      status: "filled", brokerOrderId: "broker-bound-1", filledQuantity: 1,
+    });
+    const attempt = f.store.addOrder({
+      createdAt: NOW, updatedAt: NOW, intent: optionIntent(),
+      verdict: { approved: true, isExit: false, checks: [] },
+      status: "triggering",
+      error: "Option submission is uncertain. Reconcile with Robinhood before any retry.",
+    });
+    await f.gate.sync();
+    assert.equal(f.store.getOrder(attempt.id)?.status, "triggering");
+    assert.equal(f.store.getOrder(attempt.id)?.brokerOrderId, undefined);
+    assert.equal(f.store.getOrder(bound.id)?.status, "filled");
+    assert.equal(f.store.getOrder(bound.id)?.brokerOrderId, "broker-bound-1");
+  });
 });
 
 describe("uncertain option attempts", () => {

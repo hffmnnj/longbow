@@ -46,12 +46,20 @@ export function optionPlacementRequest(prepared: ReturnType<typeof optionOrderRe
  */
 export function optionPlacementAcknowledgment(response: unknown): OptionPlacementAck | undefined {
   const payload = record(response);
-  if (typeof payload.customer_approval_required !== "boolean") return undefined;
-  if (payload.customer_approval_required === false && payload.order != null) {
-    const order = record(payload.order);
-    const id = order.order_id ?? order.id;
-    if (typeof id === "string" && optionBrokerId.test(id) &&
-        (order.order_id === undefined || order.id === undefined || order.order_id === order.id)) return { brokerOrderId: id };
+  if (payload.customer_approval_required === true) {
+    const approvalId = payload.approval_id;
+    return typeof approvalId === "string" && optionBrokerId.test(approvalId) ? { approvalId } : undefined;
+  }
+  // Live placement replies may omit customer_approval_required and/or the
+  // order envelope (observed Dec 11: the order filled at Robinhood while this
+  // parser returned undefined and stranded the local record in triggering).
+  // Accept a consistent broker order ID wherever it appears, mirroring the
+  // equity placement paths; approval-required replies never reach here.
+  const order = payload.order != null ? record(payload.order) : undefined;
+  const ids = [order?.order_id, order?.id, payload.order_id, payload.id]
+    .filter((id): id is string => typeof id === "string");
+  if (ids.length > 0 && ids.every((id) => optionBrokerId.test(id)) && new Set(ids).size === 1) {
+    return { brokerOrderId: ids[0]! };
   }
   const approvalId = payload.approval_id;
   return typeof approvalId === "string" && optionBrokerId.test(approvalId) ? { approvalId } : undefined;

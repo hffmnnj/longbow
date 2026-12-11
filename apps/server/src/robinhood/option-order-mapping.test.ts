@@ -49,9 +49,21 @@ test("an approval or ambiguous broker reply is not treated as an order acknowled
   assert.deepEqual(optionPlacementAcknowledgment({
     customer_approval_required: false, approval_id: BROKER_ORDER,
   }), { approvalId: BROKER_ORDER });
+  // Live Dec 11 placement reply carried no boolean and no order envelope,
+  // yet the order filled - a consistent top-level ID is an acknowledgment.
+  assert.deepEqual(optionPlacementAcknowledgment({
+    order: { id: BROKER_ORDER },
+  }), { brokerOrderId: BROKER_ORDER });
+  assert.deepEqual(optionPlacementAcknowledgment({
+    order_id: BROKER_ORDER,
+  }), { brokerOrderId: BROKER_ORDER });
+  assert.deepEqual(optionPlacementAcknowledgment({
+    customer_approval_required: false, order_id: BROKER_ORDER, id: BROKER_ORDER,
+  }), { brokerOrderId: BROKER_ORDER });
   for (const ambiguous of [
     { customer_approval_required: true, order: { id: BROKER_ORDER } },
-    { order: { id: BROKER_ORDER } },
     { customer_approval_required: false, order: { id: BROKER_ORDER, order_id: SPY_PUT } },
+    { order_id: BROKER_ORDER, id: SPY_PUT },
+    { customer_approval_required: false, order_id: "not-a-broker-id" },
   ]) assert.equal(optionPlacementAcknowledgment(ambiguous), undefined);
 });

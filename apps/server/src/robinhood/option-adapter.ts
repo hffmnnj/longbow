@@ -180,7 +180,10 @@ export function createRobinhoodOptionAdapter(deps: {
       return prepareOptionPlacement(ticket, call, session, accountPin);
     },
     async reconcile(order, receipt) {
-      if (!order.brokerOrderId && !receipt) return undefined;
+      // Uncertain sends (triggering, no recorded identity) still query the
+      // agent-initiated window below so reconcileOptionOrder can adopt a
+      // sole exact-terms row; other identity-less orders never query.
+      if (!order.brokerOrderId && !receipt && order.status !== "triggering") return undefined;
       const { accountId } = await account();
       if (receipt && receipt.accountPin !== accountId) throw new BrokerMappingError("Robinhood options approval account changed");
       const filter = order.brokerOrderId
