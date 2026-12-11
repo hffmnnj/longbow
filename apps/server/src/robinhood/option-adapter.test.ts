@@ -472,12 +472,20 @@ test("an uncertain send adopts the sole exact-terms row when the ack carried no 
       });
       return { orders: [
         orderRow({ id: OTHER_BROKER_ORDER, ref_id: undefined, price: "9.99" }),
-        orderRow({ ref_id: undefined, state: "filled", processed_quantity: "2" }),
+        // Live row shape (Dec 11): broker-UUID ref_id, decimal strings, no
+        // average_price - fill price in the leg execution.
+        orderRow({
+          ref_id: "018e5f7a-2b3c-4d5e-8f60-1234567890ab", state: "filled",
+          quantity: "2.00000", price: "1.75000000", processed_quantity: "2.00000",
+          average_price: undefined,
+          legs: [{ option_id: INSTRUMENT, side: "buy", position_effect: "open", ratio_quantity: 1,
+            executions: [{ price: "1.66000000" }] }],
+        }),
       ] };
     },
   });
   assert.deepEqual(await makeAdapter(fake.call).reconcile(order), {
-    brokerOrderId: BROKER_ORDER, status: "filled", filledQuantity: 2, averageFillPrice: 1.65,
+    brokerOrderId: BROKER_ORDER, status: "filled", filledQuantity: 2, averageFillPrice: 1.66,
   });
 
   const ambiguous = fakeBroker({

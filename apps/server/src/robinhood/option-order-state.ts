@@ -1,6 +1,6 @@
 import { type OrderRecord } from "@rh/shared";
 import { BrokerMappingError, record } from "./mapping.ts";
-import { optionBrokerId } from "./option-order-mapping.ts";
+import { optionBrokerId, optionContractMultiplier } from "./option-order-mapping.ts";
 
 type State = Pick<OrderRecord, "brokerOrderId" | "status" | "filledQuantity" | "averageFillPrice">;
 
@@ -24,9 +24,10 @@ export function optionOrderRows(data: Record<string, unknown>): Record<string, u
  * One scoped exception: an uncertain send whose acknowledgment carried no
  * identity at all (no broker order ID, no approval receipt) can only be
  * adopted from the adapter's agent-initiated, creation-window query. There,
- * a sole row matching the approved contract and terms exactly - carrying no
- * ref_id, so no other order's reference - is adopted; zero or several
- * candidates never prove anything.
+ * a sole row matching the approved contract and terms exactly is adopted,
+ * unless its ref_id is a Longbow idempotency hash (64 hex), which belongs to
+ * an identity path or another local order; live rows carry a broker-issued
+ * UUID ref_id instead. Zero or several candidates never prove anything.
  */
 export function reconcileOptionOrder(order: OrderRecord, accountId: string, rows: Record<string, unknown>[], approvalId?: string): State | undefined {
   const t = order.intent.longOption;
@@ -49,7 +50,8 @@ export function reconcileOptionOrder(order: OrderRecord, accountId: string, rows
     ? rows.filter((row) => order.brokerOrderId !== undefined
       ? (row.id ?? row.order_id) === order.brokerOrderId
       : row.ref_id === approvalId)
-    : rows.filter((row) => row.ref_id === undefined && !termsMismatch(row));
+    : rows.filter((row) => (row.ref_id === undefined ||
+        typeof row.ref_id === "string" && !/^[0-9a-f]{64}$/i.test(row.ref_id)) && !termsMismatch(row));
   if (found.length === 0) return undefined;
   if (found.length !== 1) throw new BrokerMappingError("Robinhood options order identity was ambiguous");
   const row = found[0]!;
@@ -75,7 +77,16 @@ export function reconcileOptionOrder(order: OrderRecord, accountId: string, rows
   }
   if (status === "filled" && filled !== t.contracts ||
       status === "partially_filled" && (filled === 0 || filled === t.contracts)) throw mismatch();
-  const averageFillPrice = positiveNumber(row.average_price ?? row.average_fill_price);
+  // Live rows carry no average_price: the fill price is in the leg's first
+  // execution, else derivable from processed premium over filled contracts.
+  const firstLeg = Array.isArray(row.legs) && row.legs.length === 1 ? record(row.legs[0]) : {};
+  const firstExecution = Array.isArray(firstLeg.executions) && firstLeg.executions.length > 0
+    ? record(firstLeg.executions[0]) : {};
+  const processedPremium = positiveNumber(row.processed_premium);
+  const averageFillPrice = positiveNumber(row.average_price ?? row.average_fill_price) ??
+    positiveNumber(firstExecution.price) ??
+    (processedPremium !== undefined && filled > 0
+      ? processedPremium / (filled * optionContractMultiplier) : undefined);
   if (filled > 0 && (averageFillPrice === undefined || averageFillPrice <= 0)) throw mismatch();
   return { brokerOrderId: id, status, filledQuantity: filled, ...(filled > 0 ? { averageFillPrice } : {}) };
 }
