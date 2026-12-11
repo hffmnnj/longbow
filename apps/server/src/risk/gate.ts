@@ -432,6 +432,13 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<
       log.warn("options reconciliation returned inconsistent order data", { orderId: order.id });
       return order;
     }
+    // A broker order already bound to another local order can never adopt a
+    // second one (e.g. a later identical uncertain send in the same window).
+    if (store.ordersSince(0).some((other) => other.id !== order.id && other.intent.longOption !== undefined &&
+        other.brokerOrderId === id)) {
+      log.warn("options reconciliation matched an order already bound to another local order", { orderId: order.id, brokerOrderId: id });
+      return order;
+    }
     if (id === order.brokerOrderId && status === order.status &&
         quantity === (order.filledQuantity ?? 0) && averagePrice === order.averageFillPrice && patch.error === order.error) {
       return order;
