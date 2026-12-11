@@ -498,6 +498,26 @@ test("an uncertain send adopts the sole exact-terms row when the ack carried no 
   await expectMappingError(makeAdapter(ambiguous.call).reconcile(order), /identity was ambiguous/);
 });
 
+test("reconcile derives the fill price from leg executions when average_price is absent", async () => {
+  const order = optionOrder({ brokerOrderId: BROKER_ORDER });
+  const fake = (executions: Record<string, unknown>[]) => fakeBroker({
+    get_accounts: { accounts: [account()] },
+    get_option_orders: (args) => {
+      assert.deepEqual(args, { account_number: DEDICATED, order_id: BROKER_ORDER });
+      return { orders: [orderRow({
+        state: "filled", processed_quantity: "2", average_price: undefined,
+        legs: [{ option_id: INSTRUMENT, side: "buy", position_effect: "open", ratio_quantity: 1, executions }],
+      })] };
+    },
+  });
+  assert.deepEqual(
+    await makeAdapter(fake([{ price: "1.00", quantity: "1" }, { price: "2.00", quantity: "1" }]).call).reconcile(order),
+    { brokerOrderId: BROKER_ORDER, status: "filled", filledQuantity: 2, averageFillPrice: 1.5 });
+  await expectMappingError(
+    makeAdapter(fake([{ price: "1.00" }, { price: "2.00" }]).call).reconcile(order),
+    /did not match the approved contract and terms/);
+});
+
 test("cancel acts only after the exact existing order reconciles", async () => {
   const order = optionOrder({ brokerOrderId: BROKER_ORDER });
   const cancelled: Record<string, unknown>[] = [];
