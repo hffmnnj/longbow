@@ -1542,11 +1542,14 @@ describe("long options in the shared order gate", () => {
     // during the wait for the tap.
     let askCents = 175;
     const placed: string[] = [];
-    const brokerFor = (xspOpenOnly: boolean, cash: { equityCents: number; settledUnreservedCashCents: number }) => ({
+    const brokerFor = (xspOpenOnly: boolean, cash: { equityCents: number; settledUnreservedCashCents: number }, injectBudget = false) => ({
       ...(xspOpenOnly ? { xspOpenOnly: true } : {}),
       facts: async (...args: Parameters<typeof optionFacts>) => {
         const base = await optionFacts(...args);
-        return { ...base, ...cash, quote: { ...base.quote, bidCents: askCents - 1, askCents } };
+        return {
+          ...base, ...cash, quote: { ...base.quote, bidCents: askCents - 1, askCents },
+          ...(injectBudget ? { ownerPremiumBudgetCents: 200_000 } : {}),
+        };
       },
       review: async () => ({
         noAlerts: true, approvalRequired: false,
@@ -1582,15 +1585,33 @@ describe("long options in the shared order gate", () => {
     assert.equal(refused.verdict.checks.find((c) => c.rule === "options_entry_limit")?.ok, false);
     assert.deepEqual(placed, [ticket.id]);
 
-    // Discretionary tickets keep the strict limit-at-or-below-ask rule.
+    // Exact boundary: 20 cents of drift passes, 21 cents refuses.
+    askCents = 175;
+    const ticket3 = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
+    assert.equal(ticket3.status, "pending_approval", JSON.stringify(ticket3.verdict));
+    askCents = 155;
+    const boundary = await directed.gate.approve(ticket3.id);
+    assert.equal(boundary.status, "submitted", JSON.stringify(boundary.verdict));
+    askCents = 175;
+    const ticket4 = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
+    assert.equal(ticket4.status, "pending_approval", JSON.stringify(ticket4.verdict));
+    askCents = 154;
+    const pastBoundary = await directed.gate.approve(ticket4.id);
+    assert.equal(pastBoundary.status, "rejected_risk");
+    assert.equal(pastBoundary.verdict.checks.find((c) => c.rule === "options_entry_limit")?.ok, false);
+    assert.deepEqual(placed, [ticket.id, ticket3.id]);
+
+    // Discretionary tickets keep the strict limit-at-or-below-ask rule, and an
+    // adapter-injected owner budget is stripped by the gate.
     askCents = 175;
     const plain = setup({
       mode: "auto",
-      optionBroker: brokerFor(false, { equityCents: 2_000_000, settledUnreservedCashCents: 500_000 }),
+      optionBroker: brokerFor(false, { equityCents: 2_000_000, settledUnreservedCashCents: 500_000 }, true),
     });
     plain.store.settings.risk.maxSpreadBps = 100;
     const ownTicket = await plain.gate.submit(optionIntent());
     assert.equal(ownTicket.status, "pending_approval", JSON.stringify(ownTicket.verdict));
+    assert.equal(ownTicket.verdict.checks.some((c) => c.rule === "options_owner_budget"), false);
     askCents = 170; // Only 5 cents of drift, but no owner budget governs.
     const ownRefused = await plain.gate.approve(ownTicket.id);
     assert.equal(ownRefused.status, "rejected_risk");

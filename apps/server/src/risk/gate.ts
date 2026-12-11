@@ -332,7 +332,8 @@ export function createOrderGate(deps: OrderGateDeps): OrderGate & Required<Pick<
         ...facts,
         settings,
         market: calendar.clock(clock.now()),
-        ...(ownerPremiumBudgetCents === undefined ? {} : { ownerPremiumBudgetCents }),
+        // Gate-derived only: an adapter must never inject an owner budget.
+        ownerPremiumBudgetCents,
       });
       if (!adapter.xspOpenOnly || isExit || !verdict.approved) return verdict;
       if (intent.ownerInstruction !== undefined) {
