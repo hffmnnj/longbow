@@ -1536,6 +1536,67 @@ describe("long options in the shared order gate", () => {
     assert.equal(ownOrder.verdict.checks.find((c) => c.rule === "options_premium_at_risk")?.ok, false);
   });
 
+  it("an owner ticket survives ask drift within 20 cents at approval but not beyond it", async () => {
+    // Live Dec 11 failure: tickets submitted marketable at the ask were
+    // rejected at the approval recheck when the ask ticked a few cents lower
+    // during the wait for the tap.
+    let askCents = 175;
+    const placed: string[] = [];
+    const brokerFor = (xspOpenOnly: boolean, cash: { equityCents: number; settledUnreservedCashCents: number }) => ({
+      ...(xspOpenOnly ? { xspOpenOnly: true } : {}),
+      facts: async (...args: Parameters<typeof optionFacts>) => {
+        const base = await optionFacts(...args);
+        return { ...base, ...cash, quote: { ...base.quote, bidCents: askCents - 1, askCents } };
+      },
+      review: async () => ({
+        noAlerts: true, approvalRequired: false,
+        place: async (id: string) => { placed.push(id); return { brokerOrderId: "broker-xsp" }; },
+      }),
+      reconcile: async () => undefined, cancel: async () => {},
+    });
+    const xspIntent = (): OrderIntent => {
+      const base = optionIntent();
+      return { ...base, symbol: "XSP", longOption: { ...base.longOption!, symbol: "XSP" } };
+    };
+    const directed = setup({
+      mode: "auto",
+      optionBroker: brokerFor(true, { equityCents: 200_000, settledUnreservedCashCents: 100_000 }),
+      ownerMessages: [{ id: "owner-opts", at: NOW - 1000, text: "$200 in options" }],
+    });
+    const ticket = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
+    assert.equal(ticket.status, "pending_approval", JSON.stringify(ticket.verdict));
+
+    askCents = 160; // Limit 175 now exceeds the verified ask by 15 cents.
+    const approved = await directed.gate.approve(ticket.id);
+    assert.equal(approved.status, "submitted", JSON.stringify(approved.verdict));
+    assert.equal(approved.verdict.checks.find((c) => c.rule === "options_entry_limit")?.ok, true);
+    assert.match(approved.verdict.checks.find((c) => c.rule === "options_entry_limit")?.detail ?? "", /Owner order/);
+    assert.deepEqual(placed, [ticket.id]);
+
+    askCents = 175;
+    const ticket2 = await directed.gate.submit({ ...xspIntent(), ownerInstruction: "$200 in options" });
+    assert.equal(ticket2.status, "pending_approval", JSON.stringify(ticket2.verdict));
+    askCents = 140; // 35 cents of drift exceeds the tolerance.
+    const refused = await directed.gate.approve(ticket2.id);
+    assert.equal(refused.status, "rejected_risk");
+    assert.equal(refused.verdict.checks.find((c) => c.rule === "options_entry_limit")?.ok, false);
+    assert.deepEqual(placed, [ticket.id]);
+
+    // Discretionary tickets keep the strict limit-at-or-below-ask rule.
+    askCents = 175;
+    const plain = setup({
+      mode: "auto",
+      optionBroker: brokerFor(false, { equityCents: 2_000_000, settledUnreservedCashCents: 500_000 }),
+    });
+    plain.store.settings.risk.maxSpreadBps = 100;
+    const ownTicket = await plain.gate.submit(optionIntent());
+    assert.equal(ownTicket.status, "pending_approval", JSON.stringify(ownTicket.verdict));
+    askCents = 170; // Only 5 cents of drift, but no owner budget governs.
+    const ownRefused = await plain.gate.approve(ownTicket.id);
+    assert.equal(ownRefused.status, "rejected_risk");
+    assert.equal(ownRefused.verdict.checks.find((c) => c.rule === "options_entry_limit")?.ok, false);
+  });
+
   it("auto still waits for an owner tap and a kill switch during review prevents the first send", async () => {
     const f = setup({ mode: "auto", optionBroker: {
       facts: optionFacts,
